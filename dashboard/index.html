@@ -13,10 +13,17 @@
       <div class="radar-mark" aria-hidden="true"><span class="sweep"></span><span class="blip b1"></span><span class="blip b2"></span><span class="blip b3"></span></div>
       <div>
         <h1>Token Launch Radar</h1>
-        <p class="tagline">Pre-token protocols ranked by expected value: value if launched &times; launch odds, each with a farm plan.</p>
+        <p class="tagline" id="scope-line">Pre-token protocols ranked by expected value: value if launched &times; launch odds, each with a costed farm plan.</p>
       </div>
     </div>
-    <div class="snapshot-meta" id="snapshot-meta"></div>
+    <div class="head-right">
+      <div class="pills">
+        <span class="pill">Nested out-of-fold</span>
+        <span class="pill">Chronological WF split</span>
+        <span class="pill">Deterministic snapshot</span>
+      </div>
+      <div class="snapshot-meta" id="snapshot-meta"></div>
+    </div>
   </header>
 
   <section class="coverage" id="coverage" aria-label="Coverage accounting"></section>
@@ -25,7 +32,7 @@
 
   <section class="terms" id="terms" aria-label="Terms tested"></section>
 
-  <section class="charts" id="charts" aria-label="Validation charts"></section>
+  <section class="picks" id="picks" aria-label="Desk picks"></section>
 
   <main id="view"></main>
 

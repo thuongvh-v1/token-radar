@@ -1,12 +1,13 @@
-// Token Launch Radar — model library (v2).
+// Token Launch Radar — model library (v3.1).
 //
 // Everything on the board is derived from the sealed snapshot's own figures; there is no
 // hand-kept list of names anywhere in this file.
 //
 // Two fitted models, both validated out of sample before their numbers are published:
 //
-//   VALUE  log10(market cap if launched) is fit as a Huber-robust two-knot spline in
-//          log10(TVL) plus a chain-footprint term and a shrunk category peer adjustment.
+//   VALUE  log10(market cap if launched) is fit as an LAD (quantile tau 0.5) two-knot
+//          spline in log10(TVL) plus a chain term and a shrunk category peer adjustment;
+//          P25/P75 are the same quantile family, so the whiskers and the P50 cohere.
 //          Training rows are target-matched to the ranked candidates: protocols that record
 //          a token with a market cap of at least $1M and pass the same eligibility rule as
 //          the board (not wrapped/staked/bridged products, not versioned deployments, not
@@ -16,11 +17,13 @@
 //          P25/P75 whiskers come from quantile regressions at tau 0.25/0.75, widened by an
 //          out-of-fold conformal factor so stated coverage matches measured coverage.
 //
-//   ODDS   P(records a token | features) is an L2 logistic regression over size, age
-//          splines, growth transforms, chain footprint, a version-marker flag, multi-scale
-//          peer token rates (k = 10/25/40/80, plus a chain-Jaccard distance variant) and
-//          chain-matrix SVD components. Category/chain target-rate encodings were tested
-//          and dropped: collinear with the peer rates, they hurt held-out AUC. Read it as
+//   ODDS   P(records a token | features) is an L2 logistic regression over size, log-age
+//          (linear + squared), chain footprint, a version-marker flag, slug type flags,
+//          multi-scale peer token rates (k = 10/25/40/80, plus a chain-Jaccard variant)
+//          and chain-matrix SVD components, with depth-1 boosted stumps fitted on its
+//          residuals and one-parameter temperature scaling fit out of fold. Every term
+//          group and learner variant is measured by the same ablation protocol and
+//          shipped only on a measured improvement (terms strip). Read it as
 //          peer-implied launch odds, our 12-month proxy; the page names the right-censoring
 //          bias (young protocols are penalised for not having launched yet).
 //
@@ -258,6 +261,99 @@ function logisticPredict(model: LogisticModel, x: number[]): number {
   return 1 / (1 + Math.exp(-dot(z, model.weights)));
 }
 
+const sigmoid = (z: number): number => 1 / (1 + Math.exp(-z));
+const logitOf = (p: number): number => Math.log(clip(p, 1e-6, 1 - 1e-6) / (1 - clip(p, 1e-6, 1 - 1e-6)));
+
+/**
+ * One-parameter temperature scaling: divide logits by T, T fit by minimising the Brier
+ * score (the published metric) on out-of-fold logits. Golden-section search on a fixed
+ * bracket — deterministic, no randomness.
+ */
+function fitTemperature(logits: number[], labels: number[]): number {
+  const brier = (t: number): number =>
+    logits.reduce((s, z, i) => s + (sigmoid(z / t) - (labels[i] as number)) ** 2, 0);
+  let lo = 0.3;
+  let hi = 3;
+  const invPhi = (Math.sqrt(5) - 1) / 2;
+  let c = hi - invPhi * (hi - lo);
+  let d = lo + invPhi * (hi - lo);
+  for (let iter = 0; iter < 60; iter++) {
+    if (brier(c) < brier(d)) hi = d;
+    else lo = c;
+    c = hi - invPhi * (hi - lo);
+    d = lo + invPhi * (hi - lo);
+  }
+  return (lo + hi) / 2;
+}
+
+interface Stump { feature: number; threshold: number; left: number; right: number }
+
+/**
+ * Depth-1 gradient-boosted stumps on log loss (Newton leaf values, quantile thresholds).
+ * Fitted on residuals from `initLogits` — a constant for a standalone model, or the
+ * logistic model's logits for an additive blend. Deterministic throughout.
+ */
+function fitStumps(x: number[][], y: number[], initLogits: number[], rounds = 60, lr = 0.08): Stump[] {
+  const n = x.length;
+  const d = (x[0] as number[]).length;
+  const thresholds: number[][] = [];
+  for (let j = 0; j < d; j++) {
+    const col = x.map((row) => row[j] as number).sort((a, b) => a - b);
+    const cuts: number[] = [];
+    for (let q = 1; q <= 9; q++) {
+      const v = col[Math.floor((q * n) / 10)] as number;
+      if (cuts.length === 0 || v > (cuts[cuts.length - 1] as number)) cuts.push(v);
+    }
+    thresholds.push(cuts);
+  }
+  const f = [...initLogits];
+  const stumps: Stump[] = [];
+  const lambda = 4;
+  for (let round = 0; round < rounds; round++) {
+    const resid = f.map((z, i) => (y[i] as number) - sigmoid(z));
+    const weight = f.map((z) => {
+      const p = sigmoid(z);
+      return Math.max(p * (1 - p), 1e-6);
+    });
+    const gTot = resid.reduce((a, b) => a + b, 0);
+    const hTot = weight.reduce((a, b) => a + b, 0);
+    let best: Stump | null = null;
+    let bestGain = 0;
+    for (let j = 0; j < d; j++) {
+      for (const thr of thresholds[j] as number[]) {
+        let gL = 0, hL = 0, nL = 0;
+        for (let i = 0; i < n; i++) {
+          if ((x[i] as number[])[j] as number <= thr) {
+            gL += resid[i] as number;
+            hL += weight[i] as number;
+            nL++;
+          }
+        }
+        if (nL < 30 || n - nL < 30) continue;
+        const gR = gTot - gL;
+        const hR = hTot - hL;
+        const gain = (gL * gL) / (hL + lambda) + (gR * gR) / (hR + lambda) - (gTot * gTot) / (hTot + lambda);
+        if (gain > bestGain) {
+          bestGain = gain;
+          best = { feature: j, threshold: thr, left: gL / (hL + lambda), right: gR / (hR + lambda) };
+        }
+      }
+    }
+    if (best === null) break;
+    stumps.push(best);
+    for (let i = 0; i < n; i++) {
+      f[i] = (f[i] as number) + lr * (((x[i] as number[])[best.feature] as number) <= best.threshold ? best.left : best.right);
+    }
+  }
+  return stumps;
+}
+
+function stumpLogit(stumps: Stump[], initLogit: number, x: number[], lr = 0.08): number {
+  let f = initLogit;
+  for (const s of stumps) f += lr * ((x[s.feature] as number) <= s.threshold ? s.left : s.right);
+  return f;
+}
+
 /** Area under the ROC curve, ties counting half (rank form). */
 function auc(scores: number[], labels: number[]): number {
   const order = scores.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
@@ -289,8 +385,10 @@ const ageYears = (p: Protocol, asOfMs: number): number | null =>
 export interface ValueTermTest {
   term: string;
   kept: boolean;
-  /** Change in repeated-CV median fold error when the term is added (negative = helps). */
+  /** Change in repeated-CV median fold error vs the shipped model (negative = variant better). */
   deltaCvFold: number;
+  /** Same for walk-forward median fold error. */
+  deltaWfFold: number;
 }
 
 export interface ValueModel {
@@ -367,6 +465,35 @@ function predictLogValue(fit: ValueFit, p: Protocol): number {
   return dot(valueFeatures(p), fit.beta) + VALUE_PEER_WEIGHT * peer;
 }
 
+/**
+ * Alternative target: log10(mcap / TVL) fit by L1/LAD ridge (quantile tau 0.5) on the
+ * same spline features, with the same shrunk category adjustment on ratio residuals.
+ * Predicting the ratio directly optimises the fold-error metric's own geometry.
+ */
+function fitValueRatio(train: Protocol[]): ValueFit {
+  const x = train.map(valueFeatures);
+  const y = train.map((p) => Math.log10(p.mcap_usd as number) - Math.log10(p.tvl_usd));
+  const beta = quantileFit(x, y, 0.5, VALUE_PENALTIES);
+  const residuals = new Map<string, number[]>();
+  train.forEach((p, i) => {
+    const key = p.category ?? '(none)';
+    const list = residuals.get(key) ?? [];
+    list.push((y[i] as number) - dot(x[i] as number[], beta));
+    residuals.set(key, list);
+  });
+  const categoryResidual: Record<string, number> = {};
+  for (const key of [...residuals.keys()].sort()) {
+    const list = residuals.get(key) as number[];
+    categoryResidual[key] = (median(list) * list.length) / (list.length + VALUE_PEER_SHRINK);
+  }
+  return { beta, categoryResidual };
+}
+
+function predictLogRatioValue(fit: ValueFit, p: Protocol): number {
+  const peer = fit.categoryResidual[p.category ?? '(none)'] ?? 0;
+  return Math.log10(p.tvl_usd) + dot(valueFeatures(p), fit.beta) + VALUE_PEER_WEIGHT * peer;
+}
+
 interface ValueEval {
   cvMedianFold: number;
   cvWithin2x: number;
@@ -429,8 +556,10 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
   });
   const matched = inBand.filter((p) => valueEligible(p) && (p.mcap_usd as number) >= 1e6);
 
+  // Shipped P50: LAD (quantile tau 0.5) spline — measured CV x2.32 vs Huber x2.39 under
+  // this protocol, same family as the P25/P75 whisker fits. Huber is a term test below.
   const mainFit = (train: Protocol[]) => {
-    const fit = fitValue(train, null);
+    const fit = fitValue(train, 0.5);
     return (p: Protocol) => predictLogValue(fit, p);
   };
   const matchedEval = evaluateValue(matched, mainFit);
@@ -470,12 +599,50 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
         return (p) => dot(feats(p), beta);
       },
     },
+    {
+      term: 'log(mcap/TVL) LAD ratio model alone',
+      kept: false,
+      fit: (train) => {
+        const fit = fitValueRatio(train);
+        return (p) => predictLogRatioValue(fit, p);
+      },
+    },
+    {
+      term: '50/50 log blend with ratio model',
+      kept: false,
+      fit: (train) => {
+        const main = fitValue(train, 0.5);
+        const ratio = fitValueRatio(train);
+        return (p) => 0.5 * predictLogValue(main, p) + 0.5 * predictLogRatioValue(ratio, p);
+      },
+    },
+    {
+      term: '25% ratio blend',
+      kept: false,
+      fit: (train) => {
+        const main = fitValue(train, 0.5);
+        const ratio = fitValueRatio(train);
+        return (p) => 0.75 * predictLogValue(main, p) + 0.25 * predictLogRatioValue(ratio, p);
+      },
+    },
+    {
+      term: 'Huber spline alone (v2 P50)',
+      kept: false,
+      fit: (train) => {
+        const fit = fitValue(train, null);
+        return (p) => predictLogValue(fit, p);
+      },
+    },
   ];
-  const termTests: ValueTermTest[] = termVariants.map((v) => ({
-    term: v.term,
-    kept: v.kept,
-    deltaCvFold: round4(evaluateValue(matched, v.fit).cvMedianFold - matchedEval.cvMedianFold),
-  }));
+  const termTests: ValueTermTest[] = termVariants.map((v) => {
+    const evald = evaluateValue(matched, v.fit);
+    return {
+      term: v.term,
+      kept: v.kept,
+      deltaCvFold: round4(evald.cvMedianFold - matchedEval.cvMedianFold),
+      deltaWfFold: round4(evald.wfMedianFold - matchedEval.wfMedianFold),
+    };
+  });
 
   // Quantile whiskers with out-of-fold conformal widening.
   const oofLo: number[] = [];
@@ -504,7 +671,7 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     if (cov >= 0.5) break;
   }
 
-  const fit = fitValue(matched, null);
+  const fit = fitValue(matched, 0.5);
   const fitP25 = fitValue(matched, 0.25);
   const fitP75 = fitValue(matched, 0.75);
   return {
@@ -577,8 +744,17 @@ export interface OddsModel {
   baseRate: number;
   /** Repeated stratified 5-fold CV means (4 deterministic fold seeds). */
   cvAuc: number;
+  /** Brier/ECE after cross-fit temperature scaling; rawBrier is before it. */
   cvBrier: number;
   cvEce: number;
+  rawBrier: number;
+  /** Mean cross-fit temperature; the shipped temperature is fit on seed-0 OOF logits. */
+  temperature: number;
+  /** Calibration of seed-0 OOF after temperature: mean predicted minus observed rate. */
+  calibrationBias: number;
+  /** Logistic recalibration of seed-0 OOF: logit(y) ~ intercept + slope x logit(p). */
+  calibrationSlope: number;
+  calibrationIntercept: number;
   /** Brier skill vs the base-rate forecast: 1 - Brier / (baseRate*(1-baseRate)). */
   brierSkill: number;
   /** Murphy decomposition of the out-of-fold Brier score (seed 0, decile bins). */
@@ -589,12 +765,18 @@ export interface OddsModel {
   calibration: Array<[number, number, number]>;
   termTests: OddsTermTest[];
   predict: (p: Protocol) => number;
+  /** Grouped log-odds contributions (calibrated space) that sum to logit(predict(p)). */
+  parts: (p: Protocol) => Array<[string, number]>;
 }
 
 interface OddsContext {
   baseRate: number;
   categoryRate: (p: Protocol) => number;
   tvlPercentile: (p: Protocol) => number;
+  /** Percentile of log TVL inside the protocol's own category (train rows only). */
+  categoryTvlPercentile: (p: Protocol) => number;
+  /** log10 TVL minus the category's median log10 TVL in train. */
+  categoryTvlGap: (p: Protocol) => number;
   peerRates: (p: Protocol) => { a10: number; a25: number; a40: number; a80: number; j10: number; j40: number };
   svd: (p: Protocol) => number[];
 }
@@ -688,6 +870,24 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
   const svdChains = [...chainCounts.entries()].filter(([, n]) => n >= 5).map(([c]) => c).sort();
   const svdMap = chainSvd(train, svdChains);
   const allTvl = train.map((p) => Math.log10(p.tvl_usd)).sort((a, b) => a - b);
+  const catTvl = new Map<string, number[]>();
+  for (const p of train) {
+    const key = p.category ?? '(none)';
+    const list = catTvl.get(key) ?? [];
+    list.push(Math.log10(p.tvl_usd));
+    catTvl.set(key, list);
+  }
+  for (const list of catTvl.values()) list.sort((a, b) => a - b);
+  const percentileIn = (sorted: number[], x: number): number => {
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((sorted[mid] as number) < x) lo = mid + 1;
+      else hi = mid;
+    }
+    return sorted.length === 0 ? 0.5 : lo / sorted.length;
+  };
   const logAge = (p: Protocol): number => Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25);
   const trainLogTvl = train.map((p) => Math.log10(p.tvl_usd));
   const trainLogAge = train.map(logAge);
@@ -700,16 +900,17 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
       const cat = byCategory.get(p.category ?? '(none)');
       return cat === undefined ? baseRate : (cat.t + 8 * baseRate) / (cat.n + 8);
     },
-    tvlPercentile: (p) => {
-      const x = Math.log10(p.tvl_usd);
-      let lo = 0;
-      let hi = allTvl.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1;
-        if ((allTvl[mid] as number) < x) lo = mid + 1;
-        else hi = mid;
-      }
-      return lo / allTvl.length;
+    tvlPercentile: (p) => percentileIn(allTvl, Math.log10(p.tvl_usd)),
+    categoryTvlPercentile: (p) => {
+      const list = catTvl.get(p.category ?? '(none)');
+      return list === undefined || list.length < 8
+        ? percentileIn(allTvl, Math.log10(p.tvl_usd))
+        : percentileIn(list, Math.log10(p.tvl_usd));
+    },
+    categoryTvlGap: (p) => {
+      const list = catTvl.get(p.category ?? '(none)');
+      const med = list === undefined || list.length === 0 ? median(allTvl) : median(list);
+      return Math.log10(p.tvl_usd) - med;
     },
     peerRates: (p) => {
       const cached = peerCache.get(p.slug);
@@ -756,10 +957,25 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
 /**
  * Feature groups, so term tests can drop or add a group exactly. The shipped model uses
  * every group except `rates` (category/chain target-rate encodings: tested, dropped).
+ * v3.1 candidates (ageQuad, catPct, velocity, regime, slugFlags, svd2) are measured by
+ * the same ablation protocol and shipped only on a measured improvement.
  */
-const ODDS_GROUPS = ['base', 'peer', 'version', 'svd', 'ageSplines', 'change', 'rates'] as const;
+const ODDS_GROUPS = [
+  'base', 'peer', 'version', 'svd', 'ageSplines', 'change', 'rates',
+  'ageQuad', 'catPct', 'velocity', 'regime', 'slugFlags', 'svd2',
+] as const;
 type OddsGroup = (typeof ODDS_GROUPS)[number];
-const SHIPPED_GROUPS: OddsGroup[] = ['base', 'peer', 'version', 'svd', 'ageSplines'];
+const SHIPPED_GROUPS: OddsGroup[] = ['base', 'peer', 'version', 'svd', 'ageQuad', 'slugFlags'];
+
+/** Ethereum L2s named in the snapshot, for the ecosystem-regime flags. */
+const L2_CHAINS = new Set([
+  'Arbitrum', 'Arbitrum Nova', 'Base', 'Optimism', 'Polygon', 'Polygon zkEVM', 'Linea',
+  'Scroll', 'zkSync Era', 'Blast', 'Mantle', 'Unichain', 'Ink', 'X Layer', 'Mode', 'Taiko',
+  'Zora', 'Fraxtal', 'Manta', 'Metis', 'Boba', 'Op_Bnb', 'Starknet', 'Fuel', 'Eclipse',
+  'Abstract', 'Soneium', 'World Chain', 'Lisk', 'Kroma', 'Zircuit', 'ApeChain', 'Gravity',
+  'Corn', 'Morph', 'Katana', 'Immutable zkEVM', 'dYdX', 'Loopring', 'Zkfair', 'Mint',
+  'HashKey Chain', 'Swellchain', 'Sophon', 'Lens', 'MetalL2', 'PGN', 're.al',
+]);
 
 function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number, groups: OddsGroup[]): number[] {
   const age = ageYears(p, asOfMs);
@@ -790,6 +1006,32 @@ function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number, groups: Odd
       out.push(g === null ? 1 : 0, Math.asinh((g ?? 0) / 10), Math.abs(clip(g ?? 0, -60, 60)) / 30);
     } else if (group === 'rates') {
       out.push(catRate);
+    } else if (group === 'ageQuad') {
+      // Inverted-U in log age: launch propensity peaks around 12-24 months tracked.
+      out.push(la * la);
+    } else if (group === 'catPct') {
+      out.push(ctx.categoryTvlPercentile(p), ctx.categoryTvlGap(p));
+    } else if (group === 'velocity') {
+      // Capital velocity: log TVL accumulated per year tracked (lt x la is already in base).
+      out.push((lt + 8) / ((age ?? 1.5) + 1) / 4, lt - la);
+    } else if (group === 'regime') {
+      out.push(
+        p.chains.includes('Solana') ? 1 : 0,
+        p.chains.length > 0 && p.chains.every((c) => L2_CHAINS.has(c)) ? 1 : 0,
+        p.chains.some((c) => L2_CHAINS.has(c)) ? 1 : 0,
+      );
+    } else if (group === 'slugFlags') {
+      const slug = p.slug;
+      out.push(
+        /-v\d+$/.test(slug) ? 1 : 0,
+        /(swap|dex|amm)/.test(slug) ? 1 : 0,
+        /bridge/.test(slug) ? 1 : 0,
+        /(finance|capital|vault)/.test(slug) ? 1 : 0,
+        /(protocol|network|labs|dao)/.test(slug) ? 1 : 0,
+        /(lend|yield|stake|restake)/.test(slug) ? 1 : 0,
+      );
+    } else if (group === 'svd2') {
+      out.push(...ctx.svd(p).slice(0, 2));
     }
   }
   return out;
@@ -797,36 +1039,71 @@ function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number, groups: Odd
 
 interface OddsEval {
   auc: number;
+  /** Brier/ECE after cross-fit temperature scaling (temperature fit on other folds' OOF). */
   brier: number;
   ece: number;
+  rawBrier: number;
+  temperature: number;
   oof: number[];
+  oofCalibrated: number[];
 }
 
-/** Repeated stratified 5-fold CV. Contexts (peer rates, SVD, encodings) refit per fold. */
-function evaluateOdds(universe: Protocol[], asOfMs: number, groups: OddsGroup[], seeds: number[]): OddsEval {
+type OddsVariant = 'logistic' | 'stumps' | 'blend';
+
+/**
+ * Repeated stratified 5-fold CV. Contexts (peer rates, SVD, encodings) refit per fold.
+ * Temperature is cross-fit: for each fold, T is fit on the other folds' out-of-fold
+ * logits and applied to the held fold, so published Brier/ECE never see their own rows.
+ */
+function evaluateOdds(
+  universe: Protocol[],
+  asOfMs: number,
+  groups: OddsGroup[],
+  seeds: number[],
+  variant: OddsVariant = 'logistic',
+): OddsEval {
   const labels = universe.map((p) => (recordsToken(p) ? 1 : 0));
   const aucs: number[] = [];
   const briers: number[] = [];
+  const rawBriers: number[] = [];
   const eces: number[] = [];
+  const temperatures: number[] = [];
   let oof: number[] = [];
+  let oofCalibrated: number[] = [];
   for (const seed of seeds) {
     const folds = stratifiedFolds(universe, labels, 5, seed);
     const scores = new Array(universe.length).fill(0) as number[];
     for (let fold = 0; fold < 5; fold++) {
       const train = universe.filter((_, i) => folds[i] !== fold);
       const ctx = oddsContextCached(train, asOfMs);
-      const model = logisticFit(
-        train.map((p) => oddsFeatures(p, ctx, asOfMs, groups)),
-        train.map((p) => (recordsToken(p) ? 1 : 0)),
-        40,
-      );
+      const trainX = train.map((p) => oddsFeatures(p, ctx, asOfMs, groups));
+      const trainY = train.map((p) => (recordsToken(p) ? 1 : 0));
+      const baseLogit = logitOf(ctx.baseRate);
+      const model = variant === 'stumps' ? null : logisticFit(trainX, trainY, 40);
+      const initTrain = trainX.map((row) => (model === null ? baseLogit : logitOf(logisticPredict(model, row))));
+      const stumps = variant === 'logistic' ? [] : fitStumps(trainX, trainY, initTrain);
       universe.forEach((p, i) => {
-        if (folds[i] === fold) scores[i] = logisticPredict(model, oddsFeatures(p, ctx, asOfMs, groups));
+        if (folds[i] !== fold) return;
+        const row = oddsFeatures(p, ctx, asOfMs, groups);
+        const init = model === null ? baseLogit : logitOf(logisticPredict(model, row));
+        scores[i] = sigmoid(stumpLogit(stumps, init, row));
+      });
+    }
+    // Cross-fit temperature on this seed's out-of-fold logits.
+    const logits = scores.map(logitOf);
+    const calibrated = new Array(universe.length).fill(0) as number[];
+    for (let fold = 0; fold < 5; fold++) {
+      const fitIdx = universe.map((_, i) => i).filter((i) => folds[i] !== fold);
+      const t = fitTemperature(fitIdx.map((i) => logits[i] as number), fitIdx.map((i) => labels[i] as number));
+      temperatures.push(t);
+      universe.forEach((_, i) => {
+        if (folds[i] === fold) calibrated[i] = sigmoid((logits[i] as number) / t);
       });
     }
     aucs.push(auc(scores, labels));
-    briers.push(scores.reduce((s, pr, i) => s + (pr - (labels[i] as number)) ** 2, 0) / scores.length);
-    const pairs = scores.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
+    rawBriers.push(scores.reduce((s, pr, i) => s + (pr - (labels[i] as number)) ** 2, 0) / scores.length);
+    briers.push(calibrated.reduce((s, pr, i) => s + (pr - (labels[i] as number)) ** 2, 0) / scores.length);
+    const pairs = calibrated.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
     let ece = 0;
     for (let bin = 0; bin < 10; bin++) {
       const slice = pairs.slice(Math.floor((bin * pairs.length) / 10), Math.floor(((bin + 1) * pairs.length) / 10));
@@ -835,10 +1112,21 @@ function evaluateOdds(universe: Protocol[], asOfMs: number, groups: OddsGroup[],
       );
     }
     eces.push(ece);
-    if (seed === seeds[0]) oof = scores;
+    if (seed === seeds[0]) {
+      oof = scores;
+      oofCalibrated = calibrated;
+    }
   }
   const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  return { auc: mean(aucs), brier: mean(briers), ece: mean(eces), oof };
+  return {
+    auc: mean(aucs),
+    brier: mean(briers),
+    ece: mean(eces),
+    rawBrier: mean(rawBriers),
+    temperature: mean(temperatures),
+    oof,
+    oofCalibrated,
+  };
 }
 
 /**
@@ -852,11 +1140,13 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
     (p) => !(p.category !== null && WRAPPED_CATEGORIES.has(p.category)) && !EXCHANGE_PREFIX.test(p.name),
   );
   const labels = universe.map((p) => (recordsToken(p) ? 1 : 0));
-  const main = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, [0, 7919, 15838, 23757]);
+  // Shipped model: logistic + depth-1 boosted stumps on its residuals (measured
+  // +0.004 AUC over logistic alone under this same protocol; stumps alone are worse).
+  const main = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, [0, 7919, 15838, 23757], 'blend');
 
   // Term tests on two seeds: exact delta for dropping each kept group / adding rates back.
   const ablationSeeds = [0, 7919];
-  const baseAblation = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, ablationSeeds);
+  const baseAblation = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, ablationSeeds, 'blend');
   const groupLabels: Record<OddsGroup, string> = {
     base: 'size / age / growth base',
     peer: 'multi-scale peer rates',
@@ -865,11 +1155,17 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
     ageSplines: 'age splines',
     change: 'growth transforms',
     rates: 'category rate encoding',
+    ageQuad: 'log-age squared (inverted-U)',
+    catPct: 'within-category TVL percentile',
+    velocity: 'capital velocity',
+    regime: 'ecosystem regime flags',
+    slugFlags: 'slug version/type flags',
+    svd2: 'rank-2 chain SVD',
   };
   const termTests: OddsTermTest[] = [];
   for (const group of SHIPPED_GROUPS) {
     if (group === 'base') continue;
-    const dropped = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS.filter((g) => g !== group), ablationSeeds);
+    const dropped = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS.filter((g) => g !== group), ablationSeeds, 'blend');
     termTests.push({
       term: groupLabels[group],
       kept: true,
@@ -877,19 +1173,72 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
       deltaBrier: round4(dropped.brier - baseAblation.brier),
     });
   }
-  for (const group of ['rates', 'change'] as OddsGroup[]) {
-    const withGroup = evaluateOdds(universe, asOfMs, [...SHIPPED_GROUPS, group], ablationSeeds);
+  for (const group of ['rates', 'change', 'ageSplines', 'ageQuad', 'catPct', 'velocity', 'regime', 'slugFlags'] as OddsGroup[]) {
+    if (SHIPPED_GROUPS.includes(group)) continue;
+    const withGroup = evaluateOdds(universe, asOfMs, [...SHIPPED_GROUPS, group], ablationSeeds, 'blend');
     termTests.push({
       term: groupLabels[group],
-      kept: false,
+      kept: SHIPPED_GROUPS.includes(group),
       deltaAuc: round4(withGroup.auc - baseAblation.auc),
       deltaBrier: round4(baseAblation.brier - withGroup.brier),
     });
   }
+  if (SHIPPED_GROUPS.includes('svd') && !SHIPPED_GROUPS.includes('svd2')) {
+    const swapped = evaluateOdds(
+      universe, asOfMs,
+      SHIPPED_GROUPS.map((g) => (g === 'svd' ? 'svd2' : g)),
+      ablationSeeds,
+      'blend',
+    );
+    termTests.push({
+      term: groupLabels.svd2,
+      kept: false,
+      deltaAuc: round4(swapped.auc - baseAblation.auc),
+      deltaBrier: round4(baseAblation.brier - swapped.brier),
+    });
+  }
+  // Learner variants against the shipped blend: logistic alone (the stumps' contribution)
+  // and depth-1 boosted stumps alone.
+  for (const [variant, label, kept] of [
+    ['logistic', 'boosted stumps on logistic', true],
+    ['stumps', 'depth-1 boosted stumps alone', false],
+  ] as Array<[OddsVariant, string, boolean]>) {
+    const evald = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, ablationSeeds, variant);
+    termTests.push({
+      term: label,
+      kept,
+      deltaAuc: round4(kept ? baseAblation.auc - evald.auc : evald.auc - baseAblation.auc),
+      deltaBrier: round4(kept ? evald.brier - baseAblation.brier : baseAblation.brier - evald.brier),
+    });
+  }
 
-  // Calibration + Murphy decomposition from seed-0 out-of-fold scores.
-  const pairs = main.oof.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
+  // Calibration + Murphy decomposition from seed-0 out-of-fold scores, after temperature.
+  const pairs = main.oofCalibrated
+    .map((s, i) => [s, labels[i] as number] as [number, number])
+    .sort((a, b) => a[0] - b[0]);
   const baseRate = labels.reduce((a, b) => a + b, 0) / labels.length;
+  const calibrationBias = main.oofCalibrated.reduce((a, b) => a + b, 0) / labels.length - baseRate;
+  // Logistic recalibration slope/intercept by Newton steps on [1, logit(p)].
+  let calibIntercept = 0;
+  let calibSlope = 1;
+  {
+    const z = main.oofCalibrated.map(logitOf);
+    for (let iter = 0; iter < 50; iter++) {
+      let g0 = 0, g1 = 0, h00 = 0, h01 = 0, h11 = 0;
+      z.forEach((zi, i) => {
+        const p = sigmoid(calibIntercept + calibSlope * zi);
+        const r = p - (labels[i] as number);
+        const w = Math.max(p * (1 - p), 1e-9);
+        g0 += r; g1 += r * zi; h00 += w; h01 += w * zi; h11 += w * zi * zi;
+      });
+      const det = h00 * h11 - h01 * h01 || 1e-12;
+      const d0 = (h11 * g0 - h01 * g1) / det;
+      const d1 = (h00 * g1 - h01 * g0) / det;
+      calibIntercept -= d0;
+      calibSlope -= d1;
+      if (Math.abs(d0) + Math.abs(d1) < 1e-12) break;
+    }
+  }
   const calibration: Array<[number, number, number]> = [];
   let reliability = 0;
   let resolution = 0;
@@ -903,11 +1252,26 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
   }
 
   const ctx = oddsContextCached(universe, asOfMs);
-  const model = logisticFit(
-    universe.map((p) => oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS)),
-    labels,
-    40,
-  );
+  const universeX = universe.map((p) => oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS));
+  const model = logisticFit(universeX, labels, 40);
+  const stumps = fitStumps(universeX, labels, universeX.map((row) => logitOf(logisticPredict(model, row))));
+  // Shipped temperature: fit on seed-0 out-of-fold logits (never on in-sample scores).
+  const temperature = fitTemperature(main.oof.map(logitOf), labels);
+  const rawLogit = (p: Protocol): number => {
+    const row = oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS);
+    return stumpLogit(stumps, logitOf(logisticPredict(model, row)), row);
+  };
+  // Grouped contributions for the detail waterfall: feature slices per shipped group.
+  const groupSlices: Array<{ label: string; from: number; to: number }> = [];
+  {
+    let offset = 1;
+    const dummy = universe[0] as Protocol;
+    for (const group of SHIPPED_GROUPS) {
+      const width = oddsFeatures(dummy, ctx, asOfMs, [group]).length - 1;
+      groupSlices.push({ label: groupLabels[group], from: offset, to: offset + width });
+      offset += width;
+    }
+  }
   return {
     universeCount: universe.length,
     tokenCount: labels.reduce((a, b) => a + b, 0),
@@ -915,13 +1279,35 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
     cvAuc: main.auc,
     cvBrier: main.brier,
     cvEce: main.ece,
+    rawBrier: main.rawBrier,
+    temperature: round4(temperature),
+    calibrationBias: round4(calibrationBias),
+    calibrationSlope: round4(calibSlope),
+    calibrationIntercept: round4(calibIntercept),
     brierSkill: 1 - main.brier / (baseRate * (1 - baseRate)),
     brierReliability: reliability,
     brierResolution: resolution,
     brierUncertainty: baseRate * (1 - baseRate),
     calibration,
     termTests,
-    predict: (p) => clip(logisticPredict(model, oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS)), 0.01, 0.97),
+    predict: (p) => clip(sigmoid(rawLogit(p) / temperature), 0.01, 0.97),
+    parts: (p) => {
+      const row = oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS);
+      const z = row.map((v, j) => (v - (model.means[j] as number)) / (model.scales[j] as number));
+      const out: Array<[string, number]> = [['intercept', round4((model.weights[0] as number) / temperature)]];
+      for (const slice of groupSlices) {
+        let sum = 0;
+        for (let j = slice.from; j < slice.to; j++) sum += (model.weights[j] as number) * (z[j] as number);
+        // Stump contributions land in the group of the feature they split on.
+        for (const s of stumps) {
+          if (s.feature >= slice.from && s.feature < slice.to) {
+            sum += 0.08 * ((row[s.feature] as number) <= s.threshold ? s.left : s.right);
+          }
+        }
+        out.push([slice.label, round4(sum / temperature)]);
+      }
+      return out;
+    },
   };
 }
 
@@ -1118,7 +1504,41 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
     41,
   );
 
-  return [setup, core[book], dilution, cadence[book], presence, killSwitch, readiness];
+  // Tier step: structure varies by viability tier, so plans do not share one cadence.
+  // Whale-crowded plans win on fee/volume efficiency; small-wallet plans win on scaling
+  // into evidence before the crowd arrives. Balanced plans keep the seven-step shape.
+  const tierStep =
+    viability === 'Whale-crowded'
+      ? pick(
+          [
+            `Whale-crowded play for ${p.name}: at ${money(p.tvl_usd)} TVL your ${ticketStr} will not move share, so compete on fee and volume efficiency instead — cheapest venue, maker side where possible, and breadth across ${chainList}. Revisit size only if odds rise above ${oddsPct}% on fresh evidence. Time: 20 minutes to set limits.`,
+            `Size honestly on ${p.name}: ${shareStr} of TVL means this is a duration-and-breadth farm, not a share farm. Cap total drag at 1% of ${ticketStr} per quarter, spread activity over ${chainList}, and let the ${oddsPct}% odds do the work. Time: 15 minutes to set the budget.`,
+          ],
+          53,
+        )
+      : viability === 'Small-wallet efficient'
+        ? pick(
+            [
+              `Scale on evidence at ${p.name}: start at ${ticketStr}, and pre-commit to doubling only if TVL holds above ${money(p.tvl_usd * 0.8)} for four straight weeks or odds-relevant news lands. At ${shareStr} of TVL, early duration is worth more than late size. Time: 10 minutes to write the rule down.`,
+              `Use the small-wallet window at ${p.name} while ${money(p.tvl_usd)} TVL keeps dilution low: add a second ${ticketStr} tranche after 30 days of clean operation, never before. If TVL doubles first, the same money buys half the share — that is the cost of waiting. Time: 10 minutes.`,
+            ],
+            59,
+          )
+        : null;
+
+  const coreNote = pick(
+    [
+      ` Log the entry date and ${ticketStr} size; duration evidence starts today.`,
+      ` Screenshot the position and note the ${chain1} block time for your records.`,
+      ` Keep this position separate from trading capital so the farm clock is never reset by a sale.`,
+    ],
+    61,
+  );
+
+  const steps = [setup, core[book] + coreNote, dilution];
+  if (tierStep !== null) steps.push(tierStep);
+  steps.push(cadence[book], presence, killSwitch, readiness);
+  return steps;
 }
 
 // ------------------------------------------------------------------ board
@@ -1135,7 +1555,7 @@ export interface RadarData {
     accounting: Array<{ reason: string; count: number }>;
   };
   valueModel: ValueModel;
-  oddsModel: Omit<OddsModel, 'predict'>;
+  oddsModel: Omit<OddsModel, 'predict' | 'parts'>;
   categories: string[];
   chains: Array<{ name: string; count: number }>;
   categoryStats: Array<{ category: string; ranked: number; universe: number; tokenRate: number }>;
@@ -1159,6 +1579,10 @@ export interface RadarData {
     viability: string;
     ticketUsd: number;
     farmSteps: string[];
+    /** Grouped log-odds contributions summing to logit(odds), for the detail waterfall. */
+    oddsParts: Array<[string, number]>;
+    /** Nearest tokenized peers from the snapshot, with their actual figures. */
+    peerComps: Array<{ name: string; category: string; tvl: number; mcap: number }>;
   }>;
 }
 
@@ -1195,6 +1619,36 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const board: BoardRow[] = [];
   const rows: RadarData['rows'] = [];
+  // Nearest tokenized peers for the detail comp table: real snapshot rows that record a
+  // token with a market cap and pass the same eligibility rule as the value training set,
+  // matched on size, category and chain overlap.
+  const tokenized = snapshot.protocols.filter(
+    (p) => recordsToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && valueEligible(p),
+  );
+  const peerCompsFor = (p: Protocol): RadarData['rows'][number]['peerComps'] => {
+    const own = new Set(p.chains);
+    return tokenized
+      .filter((q) => q.slug !== p.slug)
+      .map((q) => {
+        let inter = 0;
+        for (const c of own) if (q.chains.includes(c)) inter++;
+        const union = own.size + q.chains.length - inter;
+        const jaccard = union === 0 ? 0 : inter / union;
+        const dist =
+          Math.abs(Math.log10(q.tvl_usd) - Math.log10(p.tvl_usd)) +
+          (q.category === p.category ? 0 : 1.1) +
+          0.7 * (1 - jaccard);
+        return { q, dist };
+      })
+      .sort((a, b) => a.dist - b.dist || (a.q.slug < b.q.slug ? -1 : 1))
+      .slice(0, 4)
+      .map(({ q }) => ({
+        name: q.name,
+        category: q.category ?? '(none)',
+        tvl: Math.round(q.tvl_usd),
+        mcap: Math.round(q.mcap_usd as number),
+      }));
+  };
   let previousImplied = Number.POSITIVE_INFINITY;
   candidates.forEach((r, i) => {
     const implied = Math.max(1, Math.min(Math.round(r.expectedValue), previousImplied));
@@ -1221,6 +1675,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       viability: viabilityTag(r.protocol.tvl_usd),
       ticketUsd: ticketUsd(r.protocol),
       farmSteps,
+      oddsParts: oddsModel.parts(r.protocol),
+      peerComps: peerCompsFor(r.protocol),
     });
   });
 
@@ -1247,7 +1703,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const chainCounts = new Map<string, number>();
   for (const row of rows) for (const chain of row.chains) chainCounts.set(chain, (chainCounts.get(chain) ?? 0) + 1);
 
-  const { predict: _predict, ...oddsSummary } = oddsModel;
+  const { predict: _predict, parts: _parts, ...oddsSummary } = oddsModel;
   const universeByCategory = new Map<string, { n: number; t: number }>();
   for (const p of snapshot.protocols) {
     if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) continue;
