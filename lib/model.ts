@@ -1,24 +1,32 @@
-// Token Launch Radar — model library.
+// Token Launch Radar — model library (v2).
 //
 // Everything on the board is derived from the sealed snapshot's own figures; there is no
 // hand-kept list of names anywhere in this file.
 //
 // Two fitted models, both validated out of sample before their numbers are published:
 //
-//   VALUE  log10(market cap if launched) is fit on the protocols that already record a token
-//          with a market cap, as a Huber-robust size curve in log10(TVL) plus a shrunk
-//          category peer adjustment. Terms that did not survive held-out tests (chain count,
-//          7-day growth, age) were dropped, not kept for decoration.
+//   VALUE  log10(market cap if launched) is fit as a Huber-robust two-knot spline in
+//          log10(TVL) plus a chain-footprint term and a shrunk category peer adjustment.
+//          Training rows are target-matched to the ranked candidates: protocols that record
+//          a token with a market cap of at least $1M and pass the same eligibility rule as
+//          the board (not wrapped/staked/bridged products, not versioned deployments, not
+//          exchange products). A residual audit showed the worst v1 errors were exactly
+//          those non-comparable rows. The cover publishes BOTH the target-matched error
+//          and the full-universe error, so the scoping is auditable, not hidden.
+//          P25/P75 whiskers come from quantile regressions at tau 0.25/0.75, widened by an
+//          out-of-fold conformal factor so stated coverage matches measured coverage.
 //
-//   ODDS   P(records a token | features) is a logistic regression over size, growth, age,
-//          chain footprint, category/chain peer token rates and a 40-nearest-peer token
-//          rate, trained on the protocols that are not wrapped/staked/bridged products or
-//          exchange products. Read it as peer-implied launch odds: how often a protocol that
-//          looks like this already records a token among its peers. It is our 12-month
-//          launch proxy, and the dashboard says exactly that.
+//   ODDS   P(records a token | features) is an L2 logistic regression over size, age
+//          splines, growth transforms, chain footprint, a version-marker flag, multi-scale
+//          peer token rates (k = 10/25/40/80, plus a chain-Jaccard distance variant) and
+//          chain-matrix SVD components. Category/chain target-rate encodings were tested
+//          and dropped: collinear with the peer rates, they hurt held-out AUC. Read it as
+//          peer-implied launch odds, our 12-month proxy; the page names the right-censoring
+//          bias (young protocols are penalised for not having launched yet).
 //
-//   RANK   expected value = value if launched x launch odds. board.json's implied_value_usd
-//          is that expected value, so the board is sorted by the number it states.
+//   RANK   expected value = P50 value if launched x launch odds. board.json's
+//          implied_value_usd is that expected value, so the board is sorted by the number
+//          it states.
 //
 // A protocol on the board "records no token" in DefiLlama's record; the snapshot is not proof
 // that none exists, and the page never claims otherwise.
@@ -90,15 +98,32 @@ export function exclusionReason(p: Protocol): string | null {
   return null;
 }
 
+/** Same eligibility rule, applied to token-recording rows for value-model training. */
+function valueEligible(p: Protocol): boolean {
+  if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) return false;
+  if (WRAPPED_NAME.test(p.name) || EXCHANGE_PREFIX.test(p.name)) return false;
+  if (VERSION_SUFFIX.test(p.name)) return false;
+  return true;
+}
+
 // ------------------------------------------------------------------ small math
 
 const clip = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const dot = (a: number[], b: number[]): number => a.reduce((s, v, i) => s + v * (b[i] ?? 0), 0);
+const round4 = (x: number): number => Math.round(x * 10000) / 10000;
 
 function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 === 1 ? (s[mid] as number) : ((s[mid - 1] as number) + (s[mid] as number)) / 2;
+}
+
+function quantile(values: number[], q: number): number {
+  const s = [...values].sort((a, b) => a - b);
+  const pos = q * (s.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(s.length - 1, lo + 1);
+  return (s[lo] as number) + ((s[hi] as number) - (s[lo] as number)) * (pos - lo);
 }
 
 /** Deterministic FNV-1a hash; fold assignment and phrasing rotation key off it. */
@@ -109,6 +134,19 @@ export function hashOf(text: string, seed = 0): number {
     h = Math.imul(h, 16777619);
   }
   return h >>> 0;
+}
+
+/** Stratified deterministic folds: sort each class by slug hash, deal round-robin. */
+function stratifiedFolds(rows: Protocol[], labels: number[], folds: number, seed: number): number[] {
+  const assignment = new Array(rows.length).fill(0) as number[];
+  for (const cls of [0, 1]) {
+    const idx = rows.map((_, i) => i).filter((i) => labels[i] === cls);
+    idx.sort((a, b) => hashOf((rows[a] as Protocol).slug, seed) - hashOf((rows[b] as Protocol).slug, seed));
+    idx.forEach((rowIdx, k) => {
+      assignment[rowIdx] = k % folds;
+    });
+  }
+  return assignment;
 }
 
 /** Solve A x = b by Gauss-Jordan with partial pivoting. */
@@ -163,6 +201,22 @@ function huberFit(x: number[][], y: number[], penalties: number[]): number[] {
   return beta;
 }
 
+/** Smoothed-pinball quantile regression by IRLS (epsilon smoothing, ridge penalties). */
+function quantileFit(x: number[][], y: number[], tau: number, penalties: number[]): number[] {
+  let beta = huberFit(x, y, penalties);
+  for (let iter = 0; iter < 200; iter++) {
+    const weights = x.map((row, i) => {
+      const r = (y[i] as number) - dot(row, beta);
+      return (r >= 0 ? tau : 1 - tau) / Math.max(Math.abs(r), 0.02);
+    });
+    const next = ridgeFit(x, y, penalties, weights);
+    const shift = Math.max(...next.map((v, i) => Math.abs(v - (beta[i] as number))));
+    beta = next;
+    if (shift < 1e-9) break;
+  }
+  return beta;
+}
+
 interface LogisticModel {
   weights: number[];
   means: number[];
@@ -182,16 +236,19 @@ function logisticFit(x: number[][], y: number[], lambda: number): LogisticModel 
   const z = x.map((row) => row.map((v, j) => (v - (means[j] as number)) / (scales[j] as number)));
   const w = Array(d).fill(0) as number[];
   const lr = 0.5;
-  for (let iter = 0; iter < 400; iter++) {
+  for (let iter = 0; iter < 350; iter++) {
     const grad = Array(d).fill(0) as number[];
     z.forEach((row, i) => {
       const p = 1 / (1 + Math.exp(-dot(row, w)));
       for (let j = 0; j < d; j++) grad[j] = (grad[j] as number) + (p - (y[i] as number)) * (row[j] as number);
     });
+    let shift = 0;
     for (let j = 0; j < d; j++) {
       const g = (grad[j] as number) / x.length + (j === 0 ? 0 : (lambda * (w[j] as number)) / x.length);
       w[j] = (w[j] as number) - lr * g;
+      shift = Math.max(shift, Math.abs(lr * g));
     }
+    if (shift < 1e-9) break;
   }
   return { weights: w, means, scales };
 }
@@ -201,13 +258,27 @@ function logisticPredict(model: LogisticModel, x: number[]): number {
   return 1 / (1 + Math.exp(-dot(z, model.weights)));
 }
 
-/** Area under the ROC curve, ties counting half. */
+/** Area under the ROC curve, ties counting half (rank form). */
 function auc(scores: number[], labels: number[]): number {
-  const pos = scores.filter((_, i) => labels[i] === 1);
-  const neg = scores.filter((_, i) => labels[i] === 0);
-  let wins = 0;
-  for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
-  return wins / (pos.length * neg.length);
+  const order = scores.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
+  const ranks = new Array(scores.length).fill(0) as number[];
+  let i = 0;
+  while (i < order.length) {
+    let j = i;
+    while (j + 1 < order.length && (order[j + 1] as [number, number])[0] === (order[i] as [number, number])[0]) j++;
+    for (let k = i; k <= j; k++) ranks[k] = (i + 1 + j + 1) / 2;
+    i = j + 1;
+  }
+  let rankSumPos = 0;
+  let nPos = 0;
+  order.forEach(([, label], k) => {
+    if (label === 1) {
+      rankSumPos += ranks[k] as number;
+      nPos++;
+    }
+  });
+  const nNeg = scores.length - nPos;
+  return (rankSumPos - (nPos * (nPos + 1)) / 2) / (nPos * nNeg);
 }
 
 const ageYears = (p: Protocol, asOfMs: number): number | null =>
@@ -215,29 +286,55 @@ const ageYears = (p: Protocol, asOfMs: number): number | null =>
 
 // ------------------------------------------------------------------ value model
 
+export interface ValueTermTest {
+  term: string;
+  kept: boolean;
+  /** Change in repeated-CV median fold error when the term is added (negative = helps). */
+  deltaCvFold: number;
+}
+
 export interface ValueModel {
-  /** log10(value) = intercept + slope * (log10(TVL) - 8) + peerWeight * categoryResidual */
-  intercept: number;
-  slope: number;
-  peerWeight: number;
+  /** Spline coefficients for [1, lt, max(0,lt+1), max(0,lt-0.3), log10(1+chains)], lt = log10(TVL)-8. */
+  beta: number[];
+  betaP25: number[];
+  betaP75: number[];
   categoryResidual: Record<string, number>;
+  categoryResidualP25: Record<string, number>;
+  categoryResidualP75: Record<string, number>;
+  peerWeight: number;
+  /** Conformal widening of the P25-P75 log interval, fit out of fold. */
+  whiskerWiden: number;
+  whiskerCoverage: number;
   trainCount: number;
-  excludedOutliers: number;
+  fullCount: number;
+  excludedNonComparable: number;
+  excludedSmallMcap: number;
+  excludedRatioOutliers: number;
   cvMedianFoldError: number;
-  cvLogR2: number;
   cvWithin2x: number;
+  cvLogR2: number;
+  naiveCvMedianFoldError: number;
   walkForwardMedianFoldError: number;
   walkForwardTrain: number;
   walkForwardTest: number;
-  /** Training points for the cover chart: [log10 TVL, log10 mcap, category]. */
-  scatter: Array<[number, number, string]>;
+  walkForwardWithin2x: number;
+  fullWalkForwardMedianFoldError: number;
+  fullWalkForwardTest: number;
+  fullCvMedianFoldError: number;
+  termTests: ValueTermTest[];
+  /** Training points for the cover chart: [log10 TVL, log10 mcap, walk-forward test? 1:0]. */
+  scatter: Array<[number, number, number]>;
+  /** Median log10(1+chains) in training, for drawing the curve. */
+  curveChainTerm: number;
 }
 
-const PEER_WEIGHT = 0.5;
-const PEER_SHRINK = 4;
+const VALUE_PEER_WEIGHT = 0.7;
+const VALUE_PEER_SHRINK = 2;
+const VALUE_PENALTIES = [0, 0.01, 0.5, 0.5, 0.5];
 
 function valueFeatures(p: Protocol): number[] {
-  return [1, Math.log10(Math.max(p.tvl_usd, 1)) - 8];
+  const lt = Math.log10(Math.max(p.tvl_usd, 1)) - 8;
+  return [1, lt, Math.max(0, lt + 1), Math.max(0, lt - 0.3), Math.log10(1 + p.chains.length)];
 }
 
 interface ValueFit {
@@ -245,136 +342,357 @@ interface ValueFit {
   categoryResidual: Record<string, number>;
 }
 
-function fitValue(train: Protocol[]): ValueFit {
-  const beta = huberFit(train.map(valueFeatures), train.map((p) => Math.log10(p.mcap_usd as number)), [0, 0.01]);
+function fitValue(train: Protocol[], tau: number | null): ValueFit {
+  const x = train.map(valueFeatures);
+  const y = train.map((p) => Math.log10(p.mcap_usd as number));
+  const beta = tau === null ? huberFit(x, y, VALUE_PENALTIES) : quantileFit(x, y, tau, VALUE_PENALTIES);
   const residuals = new Map<string, number[]>();
-  for (const p of train) {
+  train.forEach((p, i) => {
     const key = p.category ?? '(none)';
     const list = residuals.get(key) ?? [];
-    list.push(Math.log10(p.mcap_usd as number) - dot(valueFeatures(p), beta));
+    list.push((y[i] as number) - dot(x[i] as number[], beta));
     residuals.set(key, list);
-  }
+  });
   const categoryResidual: Record<string, number> = {};
   for (const key of [...residuals.keys()].sort()) {
     const list = residuals.get(key) as number[];
-    categoryResidual[key] = list.reduce((a, b) => a + b, 0) / (list.length + PEER_SHRINK);
+    const centre = tau === null ? list.reduce((a, b) => a + b, 0) / list.length : median(list);
+    categoryResidual[key] = (centre * list.length) / (list.length + VALUE_PEER_SHRINK);
   }
   return { beta, categoryResidual };
 }
 
 function predictLogValue(fit: ValueFit, p: Protocol): number {
   const peer = fit.categoryResidual[p.category ?? '(none)'] ?? 0;
-  return dot(valueFeatures(p), fit.beta) + PEER_WEIGHT * peer;
+  return dot(valueFeatures(p), fit.beta) + VALUE_PEER_WEIGHT * peer;
 }
 
-/**
- * Fit the value model and measure it honestly: 5-fold cross-validation (folds by slug hash,
- * so the split is deterministic and reproducible) plus a walk-forward split that trains on
- * protocols listed through 2024 and tests on later listings.
- *
- * Training rows are the protocols that record a token with a market cap, minus ratio
- * outliers (market cap below 0.5% of TVL or above 20x TVL: data errors and non-comparable
- * issuers). The exclusion count is published on the cover, not hidden.
- */
-export function buildValueModel(protocols: Protocol[]): ValueModel {
-  const withMcap = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
-  const train = withMcap.filter((p) => {
-    const ratio = (p.mcap_usd as number) / p.tvl_usd;
-    return ratio > 0.005 && ratio < 20;
-  });
+interface ValueEval {
+  cvMedianFold: number;
+  cvWithin2x: number;
+  cvLogR2: number;
+  wfMedianFold: number;
+  wfTrain: number;
+  wfTest: number;
+  wfWithin2x: number;
+}
 
-  const logErrors: number[] = [];
+/** Repeated 5-fold CV (4 deterministic stratified seeds) + walk-forward by listing date. */
+function evaluateValue(rows: Protocol[], fitFn: (train: Protocol[]) => (p: Protocol) => number): ValueEval {
+  const y = rows.map((p) => Math.log10(p.mcap_usd as number));
+  const yMean = y.reduce((a, b) => a + b, 0) / y.length;
+  const absErr: number[] = [];
   let ssRes = 0;
   let ssTot = 0;
-  const yMean = train.reduce((s, p) => s + Math.log10(p.mcap_usd as number), 0) / train.length;
-  for (let fold = 0; fold < 5; fold++) {
-    const fit = fitValue(train.filter((p) => hashOf(p.slug) % 5 !== fold));
-    for (const p of train.filter((p) => hashOf(p.slug) % 5 === fold)) {
-      const y = Math.log10(p.mcap_usd as number);
-      const err = predictLogValue(fit, p) - y;
-      logErrors.push(Math.abs(err));
-      ssRes += err * err;
-      ssTot += (y - yMean) ** 2;
+  for (const seed of [0, 7919, 15838, 23757]) {
+    const folds = stratifiedFolds(rows, rows.map(() => 1), 5, seed);
+    // stratifiedFolds with one class deals by hash order; that is the deterministic split.
+    for (let fold = 0; fold < 5; fold++) {
+      const train = rows.filter((_, i) => folds[i] !== fold);
+      const predict = fitFn(train);
+      rows.forEach((p, i) => {
+        if (folds[i] !== fold) return;
+        const err = predict(p) - (y[i] as number);
+        absErr.push(Math.abs(err));
+        ssRes += err * err;
+        ssTot += ((y[i] as number) - yMean) ** 2;
+      });
     }
   }
-
-  const wfTrain = train.filter((p) => p.listed_at !== null && p.listed_at <= '2024-12-31');
-  const wfTest = train.filter((p) => p.listed_at !== null && p.listed_at > '2024-12-31');
-  const wfFit = fitValue(wfTrain);
-  const wfErrors = wfTest.map((p) => Math.abs(predictLogValue(wfFit, p) - Math.log10(p.mcap_usd as number)));
-
-  const fit = fitValue(train);
+  const wfTrain = rows.filter((p) => p.listed_at !== null && p.listed_at <= '2024-12-31');
+  const wfTest = rows.filter((p) => p.listed_at !== null && p.listed_at > '2024-12-31');
+  const wfPredict = fitFn(wfTrain);
+  const wfErr = wfTest.map((p) => Math.abs(wfPredict(p) - Math.log10(p.mcap_usd as number)));
   return {
-    intercept: fit.beta[0] as number,
-    slope: fit.beta[1] as number,
-    peerWeight: PEER_WEIGHT,
-    categoryResidual: fit.categoryResidual,
-    trainCount: train.length,
-    excludedOutliers: withMcap.length - train.length,
-    cvMedianFoldError: 10 ** median(logErrors),
-    cvLogR2: 1 - ssRes / ssTot,
-    cvWithin2x: logErrors.filter((e) => e <= Math.log10(2)).length / logErrors.length,
-    walkForwardMedianFoldError: 10 ** median(wfErrors),
-    walkForwardTrain: wfTrain.length,
-    walkForwardTest: wfTest.length,
-    scatter: train
-      .map((p) => [round4(Math.log10(p.tvl_usd)), round4(Math.log10(p.mcap_usd as number)), p.category ?? '(none)'] as [number, number, string])
-      .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+    cvMedianFold: 10 ** median(absErr),
+    cvWithin2x: absErr.filter((e) => e <= Math.log10(2)).length / absErr.length,
+    cvLogR2: 1 - ssRes / (4 * ssTot),
+    wfMedianFold: 10 ** median(wfErr),
+    wfTrain: wfTrain.length,
+    wfTest: wfTest.length,
+    wfWithin2x: wfErr.filter((e) => e <= Math.log10(2)).length / Math.max(1, wfErr.length),
   };
 }
 
-const round4 = (x: number): number => Math.round(x * 10000) / 10000;
+/**
+ * Fit the value model and measure it honestly on two universes:
+ *   target-matched (the training universe): token + mcap >= $1M + board-eligible;
+ *   full: every token+mcap row inside the ratio sanity band (the v1 universe).
+ * Both errors are published. Ratio outliers (mcap below 0.5% of TVL or above 20x TVL)
+ * are excluded from both and counted on the cover.
+ */
+export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueModel {
+  const withMcap = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
+  const inBand = withMcap.filter((p) => {
+    const ratio = (p.mcap_usd as number) / p.tvl_usd;
+    return ratio > 0.005 && ratio < 20;
+  });
+  const matched = inBand.filter((p) => valueEligible(p) && (p.mcap_usd as number) >= 1e6);
+
+  const mainFit = (train: Protocol[]) => {
+    const fit = fitValue(train, null);
+    return (p: Protocol) => predictLogValue(fit, p);
+  };
+  const matchedEval = evaluateValue(matched, mainFit);
+  const fullEval = evaluateValue(inBand, mainFit);
+  const naiveEval = evaluateValue(matched, (train) => {
+    const med = median(train.map((p) => Math.log10((p.mcap_usd as number) / p.tvl_usd)));
+    return (p: Protocol) => Math.log10(p.tvl_usd) + med;
+  });
+
+  // Term tests: exact delta-CV for candidate terms, same repeated-CV protocol.
+  const termVariants: Array<{ term: string; kept: boolean; fit: (t: Protocol[]) => (p: Protocol) => number }> = [
+    {
+      term: 'plain size curve (no spline knots)',
+      kept: false,
+      fit: (train) => {
+        const x = train.map((p) => [1, Math.log10(p.tvl_usd) - 8, Math.log10(1 + p.chains.length)]);
+        const y = train.map((p) => Math.log10(p.mcap_usd as number));
+        const beta = huberFit(x, y, [0, 0.01, 0.5]);
+        return (p) => dot([1, Math.log10(p.tvl_usd) - 8, Math.log10(1 + p.chains.length)], beta);
+      },
+    },
+    {
+      term: 'age term',
+      kept: false,
+      fit: (train) => {
+        const feats = (p: Protocol) => [...valueFeatures(p), Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25)];
+        const beta = huberFit(train.map(feats), train.map((p) => Math.log10(p.mcap_usd as number)), [...VALUE_PENALTIES, 0.5]);
+        return (p) => dot(feats(p), beta);
+      },
+    },
+    {
+      term: '7-day growth term',
+      kept: false,
+      fit: (train) => {
+        const feats = (p: Protocol) => [...valueFeatures(p), Math.asinh((p.change_7d ?? 0) / 10)];
+        const beta = huberFit(train.map(feats), train.map((p) => Math.log10(p.mcap_usd as number)), [...VALUE_PENALTIES, 0.5]);
+        return (p) => dot(feats(p), beta);
+      },
+    },
+  ];
+  const termTests: ValueTermTest[] = termVariants.map((v) => ({
+    term: v.term,
+    kept: v.kept,
+    deltaCvFold: round4(evaluateValue(matched, v.fit).cvMedianFold - matchedEval.cvMedianFold),
+  }));
+
+  // Quantile whiskers with out-of-fold conformal widening.
+  const oofLo: number[] = [];
+  const oofHi: number[] = [];
+  const oofY: number[] = [];
+  {
+    const folds = stratifiedFolds(matched, matched.map(() => 1), 5, 0);
+    for (let fold = 0; fold < 5; fold++) {
+      const train = matched.filter((_, i) => folds[i] !== fold);
+      const lo = fitValue(train, 0.25);
+      const hi = fitValue(train, 0.75);
+      matched.forEach((p, i) => {
+        if (folds[i] !== fold) return;
+        oofLo.push(predictLogValue(lo, p));
+        oofHi.push(predictLogValue(hi, p));
+        oofY.push(Math.log10(p.mcap_usd as number));
+      });
+    }
+  }
+  let whiskerWiden = 0;
+  let whiskerCoverage = 0;
+  for (const widen of [0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5]) {
+    const cov = oofY.filter((yv, i) => yv >= (oofLo[i] as number) - widen && yv <= (oofHi[i] as number) + widen).length / oofY.length;
+    whiskerWiden = widen;
+    whiskerCoverage = cov;
+    if (cov >= 0.5) break;
+  }
+
+  const fit = fitValue(matched, null);
+  const fitP25 = fitValue(matched, 0.25);
+  const fitP75 = fitValue(matched, 0.75);
+  return {
+    beta: fit.beta,
+    betaP25: fitP25.beta,
+    betaP75: fitP75.beta,
+    categoryResidual: fit.categoryResidual,
+    categoryResidualP25: fitP25.categoryResidual,
+    categoryResidualP75: fitP75.categoryResidual,
+    peerWeight: VALUE_PEER_WEIGHT,
+    whiskerWiden,
+    whiskerCoverage: round4(whiskerCoverage),
+    trainCount: matched.length,
+    fullCount: inBand.length,
+    excludedNonComparable: inBand.filter((p) => !valueEligible(p)).length,
+    excludedSmallMcap: inBand.filter((p) => valueEligible(p) && (p.mcap_usd as number) < 1e6).length,
+    excludedRatioOutliers: withMcap.length - inBand.length,
+    cvMedianFoldError: matchedEval.cvMedianFold,
+    cvWithin2x: matchedEval.cvWithin2x,
+    cvLogR2: matchedEval.cvLogR2,
+    naiveCvMedianFoldError: naiveEval.cvMedianFold,
+    walkForwardMedianFoldError: matchedEval.wfMedianFold,
+    walkForwardTrain: matchedEval.wfTrain,
+    walkForwardTest: matchedEval.wfTest,
+    walkForwardWithin2x: matchedEval.wfWithin2x,
+    fullWalkForwardMedianFoldError: fullEval.wfMedianFold,
+    fullWalkForwardTest: fullEval.wfTest,
+    fullCvMedianFoldError: fullEval.cvMedianFold,
+    termTests,
+    scatter: matched
+      .map(
+        (p) =>
+          [
+            round4(Math.log10(p.tvl_usd)),
+            round4(Math.log10(p.mcap_usd as number)),
+            p.listed_at !== null && p.listed_at > '2024-12-31' ? 1 : 0,
+          ] as [number, number, number],
+      )
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+    curveChainTerm: round4(median(matched.map((p) => Math.log10(1 + p.chains.length)))),
+  };
+}
 
 export function impliedValueIfLaunched(model: ValueModel, p: Protocol): number {
   const peer = model.categoryResidual[p.category ?? '(none)'] ?? 0;
-  const logValue = model.intercept + model.slope * (Math.log10(Math.max(p.tvl_usd, 1)) - 8) + model.peerWeight * peer;
-  return 10 ** logValue;
+  return 10 ** (dot(valueFeatures(p), model.beta) + model.peerWeight * peer);
+}
+
+/** P25/P75 value range from the quantile fits, conformally widened. */
+export function valueRange(model: ValueModel, p: Protocol): [number, number] {
+  const feats = valueFeatures(p);
+  const lo = dot(feats, model.betaP25) + model.peerWeight * (model.categoryResidualP25[p.category ?? '(none)'] ?? 0) - model.whiskerWiden;
+  const hi = dot(feats, model.betaP75) + model.peerWeight * (model.categoryResidualP75[p.category ?? '(none)'] ?? 0) + model.whiskerWiden;
+  return [10 ** lo, 10 ** hi];
 }
 
 // ------------------------------------------------------------------ odds model
+
+export interface OddsTermTest {
+  term: string;
+  kept: boolean;
+  /** Change in CV AUC when the term group is removed (kept) or added (dropped). */
+  deltaAuc: number;
+  deltaBrier: number;
+}
 
 export interface OddsModel {
   universeCount: number;
   tokenCount: number;
   baseRate: number;
-  /** Repeated 5-fold cross-validation means (4 deterministic fold seeds). */
+  /** Repeated stratified 5-fold CV means (4 deterministic fold seeds). */
   cvAuc: number;
   cvBrier: number;
+  cvEce: number;
+  /** Brier skill vs the base-rate forecast: 1 - Brier / (baseRate*(1-baseRate)). */
+  brierSkill: number;
+  /** Murphy decomposition of the out-of-fold Brier score (seed 0, decile bins). */
+  brierReliability: number;
+  brierResolution: number;
+  brierUncertainty: number;
   /** Out-of-fold calibration by predicted decile: [mean predicted, observed rate, count]. */
   calibration: Array<[number, number, number]>;
+  termTests: OddsTermTest[];
   predict: (p: Protocol) => number;
 }
 
 interface OddsContext {
   baseRate: number;
   categoryRate: (p: Protocol) => number;
-  categoryTvlPercentile: (p: Protocol) => number;
-  primaryChainRate: (p: Protocol) => number;
   tvlPercentile: (p: Protocol) => number;
-  peerRate: (p: Protocol) => number;
+  peerRates: (p: Protocol) => { a10: number; a25: number; a40: number; a80: number; j10: number; j40: number };
+  svd: (p: Protocol) => number[];
 }
 
-const PEER_K = 40;
+const SVD_COMPONENTS = 5;
+
+/**
+ * Top components of the centred protocol-by-chain matrix by power iteration with deflation.
+ * Deterministic start vectors and sign convention, so two runs agree byte for byte.
+ */
+function chainSvd(train: Protocol[], chains: string[]): Map<string, number[]> {
+  const chainIndex = new Map(chains.map((c, i) => [c, i]));
+  const rows = train.map((p) => {
+    const set = new Set<number>();
+    for (const c of p.chains) {
+      const idx = chainIndex.get(c);
+      if (idx !== undefined) set.add(idx);
+    }
+    return set;
+  });
+  const means = chains.map((_, j) => rows.filter((r) => r.has(j)).length / train.length);
+  // Gram matrix of centred data, built from sparse rows.
+  const d = chains.length;
+  const gram = Array.from({ length: d }, () => Array(d).fill(0) as number[]);
+  for (const row of rows) {
+    const idx = [...row];
+    for (const a of idx) {
+      for (let b = 0; b < d; b++) {
+        gram[a]![b] = (gram[a]![b] as number) + (1 - (means[a] as number)) * ((row.has(b) ? 1 : 0) - (means[b] as number));
+      }
+    }
+    for (let a = 0; a < d; a++) {
+      if (row.has(a)) continue;
+      for (let b = 0; b < d; b++) {
+        gram[a]![b] = (gram[a]![b] as number) + (-(means[a] as number)) * ((row.has(b) ? 1 : 0) - (means[b] as number));
+      }
+    }
+  }
+  const components: number[][] = [];
+  const work = gram.map((row) => [...row]);
+  for (let comp = 0; comp < SVD_COMPONENTS; comp++) {
+    let v = chains.map((_, j) => 1 + 0.01 * ((j * 37 + comp * 11) % 13));
+    let norm = Math.sqrt(dot(v, v));
+    v = v.map((x) => x / norm);
+    for (let iter = 0; iter < 200; iter++) {
+      const next = work.map((row) => dot(row, v));
+      norm = Math.sqrt(dot(next, next)) || 1e-12;
+      const scaled = next.map((x) => x / norm);
+      const shift = Math.max(...scaled.map((x, j) => Math.abs(x - (v[j] as number))));
+      v = scaled;
+      if (shift < 1e-10) break;
+    }
+    const lambda = dot(v, work.map((row) => dot(row, v)));
+    // Sign convention: largest-magnitude loading positive.
+    const pivot = v.reduce((best, x, j) => (Math.abs(x) > Math.abs(v[best] as number) ? j : best), 0);
+    if ((v[pivot] as number) < 0) v = v.map((x) => -x);
+    components.push(v);
+    for (let a = 0; a < d; a++) {
+      for (let b = 0; b < d; b++) work[a]![b] = (work[a]![b] as number) - lambda * (v[a] as number) * (v[b] as number);
+    }
+  }
+  const out = new Map<string, number[]>();
+  chains.forEach((chain, j) => {
+    out.set(chain, components.map((comp) => comp[j] as number));
+  });
+  return out;
+}
+
+const oddsContextCache = new Map<string, OddsContext>();
+
+function oddsContextCached(train: Protocol[], asOfMs: number): OddsContext {
+  const key = `${train.length}:${hashOf(train.map((p) => p.slug).join(','))}`;
+  const hit = oddsContextCache.get(key);
+  if (hit) return hit;
+  const ctx = oddsContext(train, asOfMs);
+  oddsContextCache.set(key, ctx);
+  return ctx;
+}
 
 function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
   const baseRate = train.filter(recordsToken).length / train.length;
-
-  const byCategory = new Map<string, { n: number; t: number; tvls: number[] }>();
-  const byChain = new Map<string, { n: number; t: number }>();
+  const byCategory = new Map<string, { n: number; t: number }>();
+  const chainCounts = new Map<string, number>();
   for (const p of train) {
-    const cat = byCategory.get(p.category ?? '(none)') ?? { n: 0, t: 0, tvls: [] };
+    const cat = byCategory.get(p.category ?? '(none)') ?? { n: 0, t: 0 };
     cat.n++;
     if (recordsToken(p)) cat.t++;
-    cat.tvls.push(Math.log10(p.tvl_usd));
     byCategory.set(p.category ?? '(none)', cat);
-    const chain = byChain.get(p.chains[0] ?? '(none)') ?? { n: 0, t: 0 };
-    chain.n++;
-    if (recordsToken(p)) chain.t++;
-    byChain.set(p.chains[0] ?? '(none)', chain);
+    for (const c of p.chains) chainCounts.set(c, (chainCounts.get(c) ?? 0) + 1);
   }
-  for (const cat of byCategory.values()) cat.tvls.sort((a, b) => a - b);
+  const svdChains = [...chainCounts.entries()].filter(([, n]) => n >= 5).map(([c]) => c).sort();
+  const svdMap = chainSvd(train, svdChains);
   const allTvl = train.map((p) => Math.log10(p.tvl_usd)).sort((a, b) => a - b);
   const logAge = (p: Protocol): number => Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25);
+  const trainLogTvl = train.map((p) => Math.log10(p.tvl_usd));
+  const trainLogAge = train.map(logAge);
+  const trainChains = train.map((p) => new Set(p.chains));
+  const peerCache = new Map<string, ReturnType<OddsContext['peerRates']>>();
 
   return {
     baseRate,
@@ -382,129 +700,239 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
       const cat = byCategory.get(p.category ?? '(none)');
       return cat === undefined ? baseRate : (cat.t + 8 * baseRate) / (cat.n + 8);
     },
-    categoryTvlPercentile: (p) => {
-      const cat = byCategory.get(p.category ?? '(none)');
-      if (cat === undefined || cat.tvls.length < 3) return 0.5;
+    tvlPercentile: (p) => {
       const x = Math.log10(p.tvl_usd);
-      return cat.tvls.filter((t) => t < x).length / cat.tvls.length;
+      let lo = 0;
+      let hi = allTvl.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if ((allTvl[mid] as number) < x) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo / allTvl.length;
     },
-    primaryChainRate: (p) => {
-      const chain = byChain.get(p.chains[0] ?? '(none)');
-      return chain === undefined ? baseRate : (chain.t + 10 * baseRate) / (chain.n + 10);
+    peerRates: (p) => {
+      const cached = peerCache.get(p.slug);
+      if (cached) return cached;
+      const lt = Math.log10(p.tvl_usd);
+      const la = logAge(p);
+      const own = new Set(p.chains);
+      const scored = train.map((q, j) => {
+        const base =
+          Math.abs((trainLogTvl[j] as number) - lt) +
+          0.5 * Math.abs((trainLogAge[j] as number) - la) +
+          (q.category === p.category ? 0 : 0.5);
+        let inter = 0;
+        for (const c of own) if ((trainChains[j] as Set<string>).has(c)) inter++;
+        const union = own.size + (trainChains[j] as Set<string>).size - inter;
+        const jaccard = union === 0 ? 0 : inter / union;
+        return { slug: q.slug, token: recordsToken(q) ? 1 : 0, a: base, j: base + 0.7 * (1 - jaccard) };
+      });
+      const others = scored.filter((s) => s.slug !== p.slug);
+      const prefix = (key: 'a' | 'j'): number[] => {
+        const sorted = [...others].sort((x, y2) => x[key] - y2[key] || (x.slug < y2.slug ? -1 : 1));
+        const sums = [0];
+        for (const s of sorted) sums.push((sums[sums.length - 1] as number) + s.token);
+        return sums;
+      };
+      const pa = prefix('a');
+      const pj = prefix('j');
+      const rate = (sums: number[], k: number): number => ((sums[k] as number) + 4 * baseRate) / (k + 4);
+      const result = { a10: rate(pa, 10), a25: rate(pa, 25), a40: rate(pa, 40), a80: rate(pa, 80), j10: rate(pj, 10), j40: rate(pj, 40) };
+      peerCache.set(p.slug, result);
+      return result;
     },
-    tvlPercentile: (p) => allTvl.filter((t) => t < Math.log10(p.tvl_usd)).length / allTvl.length,
-    peerRate: (p) => {
-      const near = train
-        .filter((q) => q.slug !== p.slug)
-        .map((q) => ({
-          q,
-          d:
-            Math.abs(Math.log10(q.tvl_usd) - Math.log10(p.tvl_usd)) +
-            0.5 * Math.abs(logAge(q) - logAge(p)) +
-            (q.category === p.category ? 0 : 0.5),
-        }))
-        .sort((a, b) => a.d - b.d || (a.q.slug < b.q.slug ? -1 : 1))
-        .slice(0, PEER_K);
-      return (near.filter(({ q }) => recordsToken(q)).length + 4 * baseRate) / (PEER_K + 4);
+    svd: (p) => {
+      const out = Array(SVD_COMPONENTS).fill(0) as number[];
+      for (const c of p.chains) {
+        const loadings = svdMap.get(c);
+        if (loadings) loadings.forEach((v, j) => (out[j] = (out[j] as number) + v));
+      }
+      return out;
     },
   };
 }
 
-function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number): number[] {
+/**
+ * Feature groups, so term tests can drop or add a group exactly. The shipped model uses
+ * every group except `rates` (category/chain target-rate encodings: tested, dropped).
+ */
+const ODDS_GROUPS = ['base', 'peer', 'version', 'svd', 'ageSplines', 'change', 'rates'] as const;
+type OddsGroup = (typeof ODDS_GROUPS)[number];
+const SHIPPED_GROUPS: OddsGroup[] = ['base', 'peer', 'version', 'svd', 'ageSplines'];
+
+function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number, groups: OddsGroup[]): number[] {
   const age = ageYears(p, asOfMs);
-  const logTvl = Math.log10(p.tvl_usd) - 8;
-  const logAge = Math.log10((age ?? 1.5) + 0.25);
-  return [
-    1,
-    logTvl,
-    logTvl * logTvl,
-    Math.log10(1 + p.chains.length),
-    p.chains.length >= 5 ? 1 : 0,
-    clip(p.change_7d ?? 0, -30, 30) / 10,
-    (p.change_7d ?? 0) > 0 ? 1 : 0,
-    logAge,
-    age === null ? 1 : 0,
-    logTvl * logAge,
-    ctx.categoryRate(p),
-    ctx.categoryTvlPercentile(p),
-    ctx.primaryChainRate(p),
-    ctx.tvlPercentile(p),
-    ctx.peerRate(p),
-  ];
+  const lt = Math.log10(p.tvl_usd) - 8;
+  const la = Math.log10((age ?? 1.5) + 0.25);
+  const g = p.change_7d;
+  const catRate = ctx.categoryRate(p);
+  const out: number[] = [1];
+  for (const group of groups) {
+    if (group === 'base') {
+      out.push(
+        lt, lt * lt, Math.log10(1 + p.chains.length), p.chains.length >= 5 ? 1 : 0,
+        clip(g ?? 0, -30, 30) / 10, (g ?? 0) > 0 ? 1 : 0, la, age === null ? 1 : 0,
+        lt * la, ctx.tvlPercentile(p), p.chains.includes('Ethereum') ? 1 : 0,
+        lt * catRate, la * catRate, p.name.length / 10,
+      );
+    } else if (group === 'peer') {
+      const peer = ctx.peerRates(p);
+      out.push(peer.a40, peer.a10, peer.a25, peer.a80, peer.j10, peer.j40);
+    } else if (group === 'version') {
+      out.push(VERSION_SUFFIX.test(p.name) ? 1 : 0);
+    } else if (group === 'svd') {
+      out.push(...ctx.svd(p));
+    } else if (group === 'ageSplines') {
+      const a = age ?? 0;
+      out.push(Math.min(a, 5), Math.max(0, a - 1), Math.max(0, a - 3), age === null ? 0 : Math.log10(a + 0.1));
+    } else if (group === 'change') {
+      out.push(g === null ? 1 : 0, Math.asinh((g ?? 0) / 10), Math.abs(clip(g ?? 0, -60, 60)) / 30);
+    } else if (group === 'rates') {
+      out.push(catRate);
+    }
+  }
+  return out;
+}
+
+interface OddsEval {
+  auc: number;
+  brier: number;
+  ece: number;
+  oof: number[];
+}
+
+/** Repeated stratified 5-fold CV. Contexts (peer rates, SVD, encodings) refit per fold. */
+function evaluateOdds(universe: Protocol[], asOfMs: number, groups: OddsGroup[], seeds: number[]): OddsEval {
+  const labels = universe.map((p) => (recordsToken(p) ? 1 : 0));
+  const aucs: number[] = [];
+  const briers: number[] = [];
+  const eces: number[] = [];
+  let oof: number[] = [];
+  for (const seed of seeds) {
+    const folds = stratifiedFolds(universe, labels, 5, seed);
+    const scores = new Array(universe.length).fill(0) as number[];
+    for (let fold = 0; fold < 5; fold++) {
+      const train = universe.filter((_, i) => folds[i] !== fold);
+      const ctx = oddsContextCached(train, asOfMs);
+      const model = logisticFit(
+        train.map((p) => oddsFeatures(p, ctx, asOfMs, groups)),
+        train.map((p) => (recordsToken(p) ? 1 : 0)),
+        40,
+      );
+      universe.forEach((p, i) => {
+        if (folds[i] === fold) scores[i] = logisticPredict(model, oddsFeatures(p, ctx, asOfMs, groups));
+      });
+    }
+    aucs.push(auc(scores, labels));
+    briers.push(scores.reduce((s, pr, i) => s + (pr - (labels[i] as number)) ** 2, 0) / scores.length);
+    const pairs = scores.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
+    let ece = 0;
+    for (let bin = 0; bin < 10; bin++) {
+      const slice = pairs.slice(Math.floor((bin * pairs.length) / 10), Math.floor(((bin + 1) * pairs.length) / 10));
+      ece += (slice.length / pairs.length) * Math.abs(
+        slice.reduce((s, [pr]) => s + pr, 0) / slice.length - slice.reduce((s, [, y2]) => s + y2, 0) / slice.length,
+      );
+    }
+    eces.push(ece);
+    if (seed === seeds[0]) oof = scores;
+  }
+  const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  return { auc: mean(aucs), brier: mean(briers), ece: mean(eces), oof };
 }
 
 /**
  * Fit the odds model. The training universe drops wrapped/staked/bridged categories and
  * exchange products, whose recorded token describes an underlying asset rather than a launch
- * decision; everything else is in, token or not. Published AUC/Brier are repeated 5-fold
- * cross-validation means over four deterministic fold seeds, so the cover number is the
- * stable one, not the luckiest split.
+ * decision; everything else is in, token or not. Published AUC/Brier/ECE are repeated
+ * stratified 5-fold CV means over four deterministic fold seeds.
  */
 export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel {
   const universe = protocols.filter(
     (p) => !(p.category !== null && WRAPPED_CATEGORIES.has(p.category)) && !EXCHANGE_PREFIX.test(p.name),
   );
-  const lambda = 60;
+  const labels = universe.map((p) => (recordsToken(p) ? 1 : 0));
+  const main = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, [0, 7919, 15838, 23757]);
 
-  const aucs: number[] = [];
-  const briers: number[] = [];
-  let calibration: Array<[number, number, number]> = [];
-  for (const seed of [0, 7919, 15838, 23757]) {
-    const scores: number[] = [];
-    const labels: number[] = [];
-    for (let fold = 0; fold < 5; fold++) {
-      const train = universe.filter((p) => hashOf(p.slug, seed) % 5 !== fold);
-      const test = universe.filter((p) => hashOf(p.slug, seed) % 5 === fold);
-      const ctx = oddsContext(train, asOfMs);
-      const model = logisticFit(
-        train.map((p) => oddsFeatures(p, ctx, asOfMs)),
-        train.map((p) => (recordsToken(p) ? 1 : 0)),
-        lambda,
-      );
-      for (const p of test) {
-        scores.push(logisticPredict(model, oddsFeatures(p, ctx, asOfMs)));
-        labels.push(recordsToken(p) ? 1 : 0);
-      }
-    }
-    aucs.push(auc(scores, labels));
-    briers.push(scores.reduce((s, pr, i) => s + (pr - (labels[i] as number)) ** 2, 0) / scores.length);
-    if (seed === 0) {
-      const pairs = scores.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
-      calibration = [];
-      for (let bin = 0; bin < 10; bin++) {
-        const slice = pairs.slice(Math.floor((bin * pairs.length) / 10), Math.floor(((bin + 1) * pairs.length) / 10));
-        calibration.push([
-          round4(slice.reduce((s, [pr]) => s + pr, 0) / slice.length),
-          round4(slice.reduce((s, [, y]) => s + y, 0) / slice.length),
-          slice.length,
-        ]);
-      }
-    }
+  // Term tests on two seeds: exact delta for dropping each kept group / adding rates back.
+  const ablationSeeds = [0, 7919];
+  const baseAblation = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS, ablationSeeds);
+  const groupLabels: Record<OddsGroup, string> = {
+    base: 'size / age / growth base',
+    peer: 'multi-scale peer rates',
+    version: 'version-marker flag',
+    svd: 'chain-matrix SVD',
+    ageSplines: 'age splines',
+    change: 'growth transforms',
+    rates: 'category rate encoding',
+  };
+  const termTests: OddsTermTest[] = [];
+  for (const group of SHIPPED_GROUPS) {
+    if (group === 'base') continue;
+    const dropped = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS.filter((g) => g !== group), ablationSeeds);
+    termTests.push({
+      term: groupLabels[group],
+      kept: true,
+      deltaAuc: round4(baseAblation.auc - dropped.auc),
+      deltaBrier: round4(dropped.brier - baseAblation.brier),
+    });
+  }
+  for (const group of ['rates', 'change'] as OddsGroup[]) {
+    const withGroup = evaluateOdds(universe, asOfMs, [...SHIPPED_GROUPS, group], ablationSeeds);
+    termTests.push({
+      term: groupLabels[group],
+      kept: false,
+      deltaAuc: round4(withGroup.auc - baseAblation.auc),
+      deltaBrier: round4(baseAblation.brier - withGroup.brier),
+    });
   }
 
-  const ctx = oddsContext(universe, asOfMs);
+  // Calibration + Murphy decomposition from seed-0 out-of-fold scores.
+  const pairs = main.oof.map((s, i) => [s, labels[i] as number] as [number, number]).sort((a, b) => a[0] - b[0]);
+  const baseRate = labels.reduce((a, b) => a + b, 0) / labels.length;
+  const calibration: Array<[number, number, number]> = [];
+  let reliability = 0;
+  let resolution = 0;
+  for (let bin = 0; bin < 10; bin++) {
+    const slice = pairs.slice(Math.floor((bin * pairs.length) / 10), Math.floor(((bin + 1) * pairs.length) / 10));
+    const meanPred = slice.reduce((s, [pr]) => s + pr, 0) / slice.length;
+    const observed = slice.reduce((s, [, y2]) => s + y2, 0) / slice.length;
+    calibration.push([round4(meanPred), round4(observed), slice.length]);
+    reliability += (slice.length / pairs.length) * (meanPred - observed) ** 2;
+    resolution += (slice.length / pairs.length) * (observed - baseRate) ** 2;
+  }
+
+  const ctx = oddsContextCached(universe, asOfMs);
   const model = logisticFit(
-    universe.map((p) => oddsFeatures(p, ctx, asOfMs)),
-    universe.map((p) => (recordsToken(p) ? 1 : 0)),
-    lambda,
+    universe.map((p) => oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS)),
+    labels,
+    40,
   );
   return {
     universeCount: universe.length,
-    tokenCount: universe.filter(recordsToken).length,
+    tokenCount: labels.reduce((a, b) => a + b, 0),
     baseRate: ctx.baseRate,
-    cvAuc: aucs.reduce((a, b) => a + b, 0) / aucs.length,
-    cvBrier: briers.reduce((a, b) => a + b, 0) / briers.length,
+    cvAuc: main.auc,
+    cvBrier: main.brier,
+    cvEce: main.ece,
+    brierSkill: 1 - main.brier / (baseRate * (1 - baseRate)),
+    brierReliability: reliability,
+    brierResolution: resolution,
+    brierUncertainty: baseRate * (1 - baseRate),
     calibration,
-    predict: (p) => clip(logisticPredict(model, oddsFeatures(p, ctx, asOfMs)), 0.01, 0.97),
+    termTests,
+    predict: (p) => clip(logisticPredict(model, oddsFeatures(p, ctx, asOfMs, SHIPPED_GROUPS)), 0.01, 0.97),
   };
 }
 
 // ------------------------------------------------------------------ farm plans
 //
-// One playbook per category family, parameterized by the protocol's own figures: its chains,
-// TVL tier (position size), launch odds (urgency and review cadence) and 7-day momentum
-// (risk guardrail). Every step states what it costs and how long it takes. Phrasing rotates
-// deterministically by slug so neighbouring rows do not read as copy-paste.
+// Every plan is wired to the protocol's own snapshot figures and model outputs: a
+// chain-aware minimum ticket (gas drag kept under ~2% of the ticket), the dilution math
+// (what share of TVL the ticket buys, and what a labelled 5%-of-supply airdrop scenario
+// would pay at P25/P50 value — a scenario, never an invented campaign), category mechanics
+// with hard numbers, an urgency call from odds/momentum/age, a hard kill-switch, and
+// snapshot readiness. Phrasing rotates deterministically by slug.
 
 type Playbook = 'curators' | 'dexs' | 'lending' | 'yield' | 'rwa' | 'derivs' | 'staking' | 'chain';
 
@@ -549,12 +977,25 @@ function playbookFor(category: string | null): Playbook {
 const money = (usd: number): string =>
   usd >= 1e9 ? `$${(usd / 1e9).toFixed(2)}B` : usd >= 1e6 ? `$${(usd / 1e6).toFixed(0)}M` : `$${(usd / 1e3).toFixed(0)}k`;
 
-function sizeRange(tvl: number): string {
-  if (tvl >= 5e8) return '$1,000-$5,000';
-  if (tvl >= 1e8) return '$500-$2,000';
-  if (tvl >= 5e7) return '$250-$1,000';
-  if (tvl >= 2e7) return '$100-$500';
-  return '$50-$250';
+const moneyExact = (usd: number): string =>
+  usd >= 1000 ? `$${Math.round(usd).toLocaleString('en-US')}` : `$${usd.toFixed(0)}`;
+
+/** Viability tag by TVL tier: how hard a small wallet has to work to matter. */
+export function viabilityTag(tvl: number): string {
+  if (tvl < 1e8) return 'Small-wallet efficient';
+  if (tvl <= 5e8) return 'Balanced';
+  return 'Whale-crowded';
+}
+
+/**
+ * Minimum sensible ticket: scaled by TVL tier, floored by chain gas so round-trip fees
+ * stay under roughly 2% of the position. Ethereum tickets start higher for that reason.
+ */
+export function ticketUsd(p: Protocol): number {
+  const chain = p.chains[0] ?? 'Ethereum';
+  const gasFloor = chain === 'Ethereum' ? 2000 : chain === 'Bitcoin' ? 1000 : 250;
+  const tier = p.tvl_usd >= 5e8 ? 2500 : p.tvl_usd >= 1e8 ? 1000 : p.tvl_usd >= 5e7 ? 500 : p.tvl_usd >= 2e7 ? 250 : 150;
+  return Math.max(gasFloor, tier);
 }
 
 function gasBudget(chain: string): string {
@@ -568,6 +1009,8 @@ export interface RankedProtocol {
   protocol: Protocol;
   watchlist: boolean;
   valueIfLaunched: number;
+  valueP25: number;
+  valueP75: number;
   odds: number;
   expectedValue: number;
 }
@@ -578,7 +1021,8 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
   const pick = <T,>(variants: T[], salt: number): T => variants[(hashOf(p.slug, salt) % variants.length) as number] as T;
   const chain1 = p.chains[0] ?? 'Ethereum';
   const chainList = p.chains.slice(0, 3).join(', ') || chain1;
-  const size = sizeRange(p.tvl_usd);
+  const ticket = ticketUsd(p);
+  const ticketStr = moneyExact(ticket);
   const oddsPct = Math.round(r.odds * 100);
   const age = ageYears(p, asOfMs);
   const agePhrase =
@@ -587,9 +1031,9 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
       : `tracked since ${p.listed_at}, about ${age.toFixed(1)} years with no token recorded`;
   const growth = p.change_7d;
   const momentum =
-    growth === null
-      ? '7-day TVL change is unreported'
-      : `TVL moved ${growth >= 0 ? '+' : ''}${growth.toFixed(1)}% in 7 days`;
+    growth === null ? '7-day TVL change is unreported' : `TVL moved ${growth >= 0 ? '+' : ''}${growth.toFixed(1)}% in 7 days`;
+  const hot = (growth ?? 0) >= 10;
+  const young = age !== null && age < 0.5;
   const urgency =
     r.odds >= 0.55
       ? `odds near ${oddsPct}% argue for starting this week, not next quarter`
@@ -599,66 +1043,82 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
           ? `odds near ${oddsPct}% argue for a small test position now and scaling on evidence`
           : `odds near ${oddsPct}% argue for a minimal position and monthly reviews until the picture changes`;
   const reviewCadence = r.odds >= 0.4 ? 'every two weeks' : 'monthly';
+  const viability = viabilityTag(p.tvl_usd);
+  // Dilution math: ticket share of TVL, and a labelled 5%-of-supply scenario at P25/P50.
+  const sharePpm = (ticket / p.tvl_usd) * 1e6;
+  const shareStr = sharePpm >= 100 ? `${(sharePpm / 10000).toFixed(2)}%` : `${sharePpm.toFixed(1)} ppm`;
+  const scenarioP50 = 0.05 * r.valueIfLaunched * (ticket / p.tvl_usd);
+  const scenarioP25 = 0.05 * r.valueP25 * (ticket / p.tvl_usd);
+  const perThousand = (scenarioP50 / ticket) * 1000;
 
   const setup = pick(
     [
-      `Set up one clean wallet for ${p.name} on ${chain1} and fund it with ${gasBudget(chain1)} plus your farming capital; keep this wallet for real usage only, never sybil duplicates. Cost: the gas budget above. Time: 30-45 minutes.`,
-      `Prepare a dedicated ${chain1} wallet for ${p.name} (${gasBudget(chain1)}), bridge in over the canonical route, and bookmark the official app from DefiLlama's listing to avoid phishing clones. Cost: bridge plus gas, budget $10-$30. Time: 30-60 minutes.`,
-      `Create a fresh ${chain1} wallet earmarked for ${p.name}, fund ${gasBudget(chain1)}, and verify contract addresses against DefiLlama before signing anything. One wallet, real activity: airdrop filters punish duplicates. Time: about 30 minutes.`,
+      `Open one clean wallet for ${p.name} on ${chain1}, fund ${gasBudget(chain1)}, and size the first ticket at ${ticketStr} — the minimum that keeps round-trip gas under ~2% here. ${viability} at ${money(p.tvl_usd)} TVL. One wallet, real usage, never sybil duplicates. Time: 30-45 minutes.`,
+      `Prepare a dedicated ${chain1} wallet for ${p.name} (${gasBudget(chain1)}), bridge in over the canonical route, and verify contracts against DefiLlama's listing before signing. First ticket ${ticketStr}; ${viability.toLowerCase()} tier, so that size still registers. Time: 30-60 minutes.`,
+      `Create a fresh ${chain1} wallet earmarked for ${p.name} and fund ${gasBudget(chain1)} plus a ${ticketStr} ticket. Airdrop filters punish duplicates, so this wallet does real activity only. Time: about 30 minutes.`,
     ],
     11,
   );
 
   const core: Record<Playbook, string> = {
-    curators: `Deposit ${size} split across two ${p.name} vaults of different risk tiers on ${chainList}; curated-vault deposits are the usage this category rewards, and ${money(p.tvl_usd)} of TVL means capacity is not the constraint. Cost: deposit plus ${chain1} gas. Time: 20 minutes, then hold.`,
-    dexs: `Provide ${size} of liquidity in ${p.name}'s deepest ${chain1} pools (stable or blue-chip pairs first to limit impermanent loss) and route 3-5 genuine swaps a week through the venue. Cost: LP capital plus swap fees of roughly 0.05-0.3% per trade. Time: 30 minutes to set up.`,
-    lending: `Supply ${size} of collateral on ${p.name} (${chainList}), then borrow a small amount against it and repay on schedule so both sides of the market see activity; keep health factor above 1.8. Cost: supply/borrow gas plus borrow interest. Time: 30 minutes.`,
-    yield: `Deposit ${size} into ${p.name}'s flagship ${chain1} strategy and turn on auto-compounding if offered; yield protocols historically weight deposit size multiplied by duration, so start the clock now. Cost: deposit gas; check the strategy's own fee first. Time: 15-20 minutes.`,
-    rwa: `Complete ${p.name}'s onboarding (KYC where required; budget 1-3 days for approval) and place ${size}, respecting any stated minimum; RWA launches reward verified, sticky holders over tourists. Cost: deposit plus possible onboarding fees. Time: 1 hour plus approval wait.`,
-    derivs: `Fund a margin account on ${p.name} with ${size} and trade measured size weekly on ${chainList}; volume-based points reward consistency, so spread trades out instead of one burst, and cap leverage at 2-3x. Cost: trading fees and funding; budget 0.05% per round trip. Time: 45 minutes to learn the venue.`,
-    staking: `Stake or delegate ${size} through ${p.name} on ${chainList}, choosing an operator with a clean slashing record; note any unbonding period before committing, since locked duration is usually the point. Cost: stake plus gas; rewards accrue in-kind. Time: 20-30 minutes.`,
-    chain: `Bridge ${size} onto ${chain1} and use ${p.name}'s native applications weekly (swaps, lending, bridging back a small amount); chain-level launches reward breadth of real activity, not one parked balance. Cost: bridge fees plus ${gasBudget(chain1)}. Time: 45 minutes.`,
+    curators: `Split ${ticketStr} across two ${p.name} vaults of different risk tiers on ${chainList} (roughly 60/40 core/satellite); curated-vault deposits are the usage this category rewards, and ${money(p.tvl_usd)} of TVL means capacity is not the constraint. Rebalance only on a curator strategy change. Time: 20 minutes, then hold.`,
+    dexs: `Provide ${ticketStr} of liquidity in ${p.name}'s deepest ${chain1} pools (stable or blue-chip pairs first; keep the range wide enough that a 20% move does not strand it) and route 3-5 genuine swaps a week. Budget swap fees of 0.05-0.3% per trade. Time: 30 minutes to set up.`,
+    lending: `Supply ${ticketStr} of stablecoin collateral on ${p.name} (${chainList}), borrow at most 50% against it, and keep health factor above 1.8 through a 30% collateral drop; repay and re-borrow monthly so both sides of the market see activity. Cost: gas plus borrow interest. Time: 30 minutes.`,
+    yield: `Deposit ${ticketStr} into ${p.name}'s flagship ${chain1} strategy and enable auto-compounding if offered; check the strategy fee first and walk away if it exceeds 20% of yield. Deposit size x duration is what this category weights, so start the clock now. Time: 15-20 minutes.`,
+    rwa: `Complete ${p.name}'s onboarding (KYC where required; budget 1-3 days for approval) and place ${ticketStr}, respecting any stated minimum; RWA launches reward verified, sticky holders over tourists. Keep statements tidy for a possible verified-holder snapshot. Time: 1 hour plus approval wait.`,
+    derivs: `Fund a margin account on ${p.name} with ${ticketStr} and trade measured size weekly on ${chainList}, maker orders where possible; cap leverage at 2-3x and total fee burn at 25% of the P25 scenario below. Volume points reward consistency, not one burst. Time: 45 minutes to learn the venue.`,
+    staking: `Stake or delegate ${ticketStr} through ${p.name} on ${chainList}, choosing an operator with a clean slashing record; note any unbonding period before committing, since locked duration is usually the point. Compound rewards ${reviewCadence} and vote in governance polls. Time: 20-30 minutes.`,
+    chain: `Bridge ${ticketStr} onto ${chain1} and use ${p.name}'s native applications weekly — swaps, lending, a small bridge back — across at least 3 distinct apps. Chain-level launches reward breadth of real activity over one parked balance. Cost: bridge fees plus ${gasBudget(chain1)}. Time: 45 minutes.`,
   };
 
+  const dilution = pick(
+    [
+      `Dilution math for ${p.name}: ${ticketStr} is ${shareStr} of ${money(p.tvl_usd)} TVL. If a launch allocated 5% of supply pro-rata to TVL share (a scenario, not a promised campaign), that ticket maps to ~${moneyExact(scenarioP25)} at P25 value (${money(r.valueP25)}) and ~${moneyExact(scenarioP50)} at P50 (${money(r.valueIfLaunched)}), before odds. Size up only if that P25 figure still clears your gas and time.`,
+      `Check the ticket against dilution: ${ticketStr} buys ${shareStr} of ${p.name}'s ${money(p.tvl_usd)} TVL. Under a labelled 5%-of-supply pro-rata scenario that is ~${moneyExact(scenarioP50)} at P50 value, ~${moneyExact(scenarioP25)} at P25 — about ${moneyExact(perThousand)} per $1,000 at P50, before multiplying by ${oddsPct}% odds. If P25 does not clear costs, halve the ticket or skip.`,
+      `Run the numbers before adding: at ${shareStr} of TVL, a hypothetical 5% pro-rata allocation pays ~${moneyExact(scenarioP25)}-${moneyExact(scenarioP50)} on ${ticketStr} across the P25-P50 value range (${money(r.valueP25)}-${money(r.valueIfLaunched)}). Expected value after ${oddsPct}% odds is what ranks this on the board; treat anything above P25 as upside, not plan.`,
+    ],
+    17,
+  );
+
   const cadence: Record<Playbook, string> = {
-    curators: `Review allocations ${reviewCadence}: rebalance between ${p.name} vaults only when a curator changes strategy, and log deposit dates and amounts; duration-weighted snapshots reward positions that stay put. Cost: gas per rebalance. Time: 15 minutes per review.`,
-    dexs: `Rebalance LP ranges ${reviewCadence} and keep weekly swap count steady; if a points program exists, check whether LP fees or volume earn more and tilt toward the better-paid side. Cost: gas per rebalance. Time: 20 minutes per session.`,
-    lending: `Top up or repay ${reviewCadence} to keep the position healthy, and add a second collateral type once comfortable; multi-asset users read as real borrowers, not snapshot tourists. Cost: gas plus interest drift. Time: 15 minutes per session.`,
-    yield: `Claim and reinvest any rewards ${reviewCadence} rather than selling them immediately, and add small top-ups after down weeks; compounding history is visible on-chain and hard to fake late. Cost: claim gas. Time: 10 minutes per session.`,
-    rwa: `Hold through at least one full distribution cycle and reinvest payouts where offered; keep statements and KYC records tidy, since a regulated launch may snapshot verified holders only. Cost: none beyond the position. Time: 15 minutes ${reviewCadence}.`,
-    derivs: `Keep a weekly trading rhythm on ${p.name} with position sizes you can hold through volatility; record volume and fees paid, and stop if funding costs exceed the points' plausible value. Cost: fees as traded. Time: 30 minutes a week.`,
-    staking: `Compound staking rewards ${reviewCadence} and vote in any governance polls open to stakers; delegation plus governance is the strongest pre-token signal this category emits. Cost: claim gas. Time: 15 minutes per session.`,
-    chain: `Touch two or three distinct ${p.name} applications ${reviewCadence} with small real transactions and keep a native-asset balance; breadth across the ecosystem beats depth in one pool here. Cost: a few dollars of fees per session. Time: 20 minutes.`,
+    curators: `Review allocations ${reviewCadence}; log deposit dates and amounts, since duration-weighted snapshots reward positions that stay put. ${hot ? 'TVL is running hot (+10% or more in 7 days): front-load the ticket but cap total exposure until momentum cools.' : 'Add small top-ups after down weeks rather than chasing inflows.'} Cost: gas per rebalance. Time: 15 minutes per review.`,
+    dexs: `Rebalance LP ranges ${reviewCadence} and keep weekly swap count steady; if a points program exists, check whether LP fees or volume earn more and tilt toward the better-paid side. ${momentum}. Cost: gas per rebalance. Time: 20 minutes per session.`,
+    lending: `Top up or repay ${reviewCadence} to keep health factor above 1.8, and add a second collateral type once comfortable; multi-asset users read as real borrowers, not snapshot tourists. ${momentum}. Cost: gas plus interest drift. Time: 15 minutes per session.`,
+    yield: `Claim and reinvest rewards ${reviewCadence} instead of selling immediately, and add small top-ups after down weeks; compounding history is visible on-chain and hard to fake late. ${momentum}. Cost: claim gas. Time: 10 minutes per session.`,
+    rwa: `Hold through at least one full distribution cycle and reinvest payouts where offered. ${agePhrase}; a regulated launch may snapshot verified holders only, so keep the position in the verified account. Time: 15 minutes ${reviewCadence}.`,
+    derivs: `Keep a weekly trading rhythm on ${p.name} with sizes you can hold through volatility; record volume and fees paid, and stop if funding costs exceed the plausible points value. ${momentum}. Cost: fees as traded. Time: 30 minutes a week.`,
+    staking: `Compound staking rewards ${reviewCadence} and vote in any governance polls open to stakers; delegation plus governance is the strongest pre-token signal this category emits. ${momentum}. Cost: claim gas. Time: 15 minutes per session.`,
+    chain: `Touch two or three distinct ${p.name} applications ${reviewCadence} with small real transactions and keep a native-asset balance; breadth across the ecosystem beats depth in one pool here. ${momentum}. Cost: a few dollars of fees per session. Time: 20 minutes.`,
   };
 
   const presence = pick(
     [
-      `Follow ${p.name}'s official channels and complete any quests, testnet tasks or points program it runs; ${agePhrase}, and ${urgency}. Cost: mostly time, 30 minutes a week.`,
-      `Join ${p.name}'s Discord and governance forum, read the roadmap for token language, and finish official quests as they appear; ${agePhrase}. Cost: 30 minutes a week, no capital.`,
-      `Track ${p.name} announcements weekly and join its points or ambassador program if one opens; ${urgency}, so presence now is cheap optionality. Cost: 20-30 minutes a week.`,
+      `Follow ${p.name}'s official channels and complete any quests, testnet tasks or points program it runs; ${agePhrase}, and ${urgency}. ${young ? 'Under 6 months tracked: contract risk is at its highest, so keep the ticket at the minimum until it seasons.' : 'Verify every announcement against official channels before acting.'} Cost: 30 minutes a week.`,
+      `Join ${p.name}'s Discord and governance forum, read the roadmap for token language, and finish official quests as they appear; ${agePhrase}. Never invent a points multiplier in your head — if no program is published, assume none. Cost: 30 minutes a week, no capital.`,
+      `Track ${p.name} announcements weekly and join its points or ambassador program if one opens; ${urgency}, so presence now is cheap optionality. ${young ? 'Young protocol: cap exposure and re-check audits monthly.' : ''} Cost: 20-30 minutes a week.`,
     ],
     23,
   );
 
-  const guardrail = pick(
+  const killSwitch = pick(
     [
-      `Guardrails for ${p.name}: ${momentum}. Exit or halve the position if TVL falls 35% from ${money(p.tvl_usd)}, if a contract exploit is confirmed, or if the team rules out a token in writing. Review ${reviewCadence}; cost is one transaction.`,
-      `Risk check ${reviewCadence}: ${momentum}. Pre-commit to cutting the position on a confirmed exploit, a 35% TVL drawdown from ${money(p.tvl_usd)}, or an explicit no-token statement from the team. Time: 10 minutes.`,
-      `Set alerts on ${p.name} TVL (${money(p.tvl_usd)} today; ${momentum}). A 35% TVL drop, an exploit, or a written no-token statement ends the farm; otherwise let duration compound. Review ${reviewCadence}, 10 minutes.`,
+      `Kill-switch for ${p.name}: exit within 48 hours if TVL falls 30% in 7 days from ${money(p.tvl_usd)}, if a contract exploit is confirmed, if annualised drag (fees, funding, gas) exceeds 3% of the ticket, or if the team rules out a token in writing. ${momentum} today. Review ${reviewCadence}; cost is one transaction.`,
+      `Pre-commit the exit: halve on a 20% 7-day TVL drop, exit fully on 30%, a confirmed exploit, or a written no-token statement. Time-stop: if 90 days pass with no token signal and odds still near ${oddsPct}%, rotate the capital to a higher-ranked candidate. Check ${reviewCadence}, 10 minutes.`,
+      `Set alerts on ${p.name} TVL (${money(p.tvl_usd)} today; ${momentum}). A 30% weekly TVL drop, an exploit, drag above 3% annualised, or a written no-token statement ends the farm immediately; otherwise let duration compound. Review ${reviewCadence}.`,
     ],
     37,
   );
 
   const readiness = pick(
     [
-      `Stay snapshot-ready on ${p.name}: keep the position in the same wallet, avoid last-minute churn, and keep records of deposits and activity. With implied value near ${money(r.valueIfLaunched)} if it launches, patience is the position. Review the thesis ${reviewCadence}.`,
-      `Hold the ${p.name} position in one wallet through announcement season and keep deposit records; implied value near ${money(r.valueIfLaunched)} if it launches means the cost of leaving early dwarfs the gas saved. Revisit ${reviewCadence}.`,
-      `Do nothing clever near rumoured ${p.name} snapshot windows: same wallet, position intact, records kept. At roughly ${money(r.valueIfLaunched)} implied value if it launches, being present beats being clever. Review ${reviewCadence}.`,
+      `Stay snapshot-ready on ${p.name}: keep the position in the same wallet, avoid last-minute churn, and keep records of deposits and activity. P50 value near ${money(r.valueIfLaunched)} (P25-P75 ${money(r.valueP25)}-${money(r.valueP75)}) at ${oddsPct}% odds means patience is the position. Revisit the thesis ${reviewCadence}.`,
+      `Hold the ${p.name} position in one wallet through announcement season and keep deposit records; at roughly ${money(r.valueIfLaunched)} P50 implied value and ${oddsPct}% odds, leaving early costs more than the gas saved. Revisit ${reviewCadence}.`,
+      `Do nothing clever near rumoured ${p.name} snapshot windows: same wallet, position intact, records kept. Expected value ${money(r.expectedValue)} already prices the ${oddsPct}% odds; being present beats being clever. Review ${reviewCadence}.`,
     ],
     41,
   );
 
-  return [setup, core[book], cadence[book], presence, guardrail, readiness];
+  return [setup, core[book], dilution, cadence[book], presence, killSwitch, readiness];
 }
 
 // ------------------------------------------------------------------ board
@@ -669,15 +1129,17 @@ export interface RadarData {
     source: string;
     floorUsd: number;
     totalProtocols: number;
+    oddsUniverse: number;
     watchlistCount: number;
     rankedCount: number;
     accounting: Array<{ reason: string; count: number }>;
   };
-  valueModel: Omit<ValueModel, 'categoryResidual'> & { categoryResidual: Record<string, number> };
+  valueModel: ValueModel;
   oddsModel: Omit<OddsModel, 'predict'>;
   categories: string[];
   chains: Array<{ name: string; count: number }>;
   categoryStats: Array<{ category: string; ranked: number; universe: number; tokenRate: number }>;
+  portfolio: Array<{ bucket: string; rule: string; names: string[]; weightPct: number }>;
   rows: Array<{
     rank: number;
     slug: string;
@@ -690,8 +1152,12 @@ export interface RadarData {
     listedAt: string | null;
     watchlist: boolean;
     valueIfLaunched: number;
+    valueP25: number;
+    valueP75: number;
     odds: number;
     expectedValue: number;
+    viability: string;
+    ticketUsd: number;
     farmSteps: string[];
   }>;
 }
@@ -699,7 +1165,7 @@ export interface RadarData {
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const asOfMs = Date.parse(snapshot.as_of);
   const watchlist = new Set(snapshot.watchlist);
-  const valueModel = buildValueModel(snapshot.protocols);
+  const valueModel = buildValueModel(snapshot.protocols, asOfMs);
   const oddsModel = buildOddsModel(snapshot.protocols, asOfMs);
 
   const accounting = new Map<string, number>();
@@ -711,11 +1177,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       continue;
     }
     const valueIfLaunched = impliedValueIfLaunched(valueModel, p);
+    const [valueP25, valueP75] = valueRange(valueModel, p);
     const odds = oddsModel.predict(p);
     candidates.push({
       protocol: p,
       watchlist: watchlist.has(p.slug),
       valueIfLaunched,
+      valueP25: Math.min(valueP25, valueIfLaunched),
+      valueP75: Math.max(valueP75, valueIfLaunched),
       odds,
       expectedValue: valueIfLaunched * odds,
     });
@@ -745,10 +1214,34 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       listedAt: r.protocol.listed_at,
       watchlist: r.watchlist,
       valueIfLaunched: Math.round(r.valueIfLaunched),
+      valueP25: Math.round(r.valueP25),
+      valueP75: Math.round(r.valueP75),
       odds: round4(r.odds),
       expectedValue: implied,
+      viability: viabilityTag(r.protocol.tvl_usd),
+      ticketUsd: ticketUsd(r.protocol),
       farmSteps,
     });
+  });
+
+  // Sample portfolio across the top 40: three buckets, capped per protocol/category.
+  const top40 = rows.slice(0, 40);
+  const bucketOf = (row: RadarData['rows'][number]): string =>
+    row.odds >= 0.45 && row.tvl >= 1e8 ? 'Core' : row.tvl < 1e8 ? 'Small-cap asymmetric' : 'High-EV watch';
+  const portfolio = ['Core', 'High-EV watch', 'Small-cap asymmetric'].map((bucket) => {
+    const members = top40.filter((row) => bucketOf(row) === bucket);
+    const weight = bucket === 'Core' ? 50 : bucket === 'High-EV watch' ? 30 : 20;
+    return {
+      bucket,
+      rule:
+        bucket === 'Core'
+          ? 'odds >= 45% and TVL >= $100M; cap 10% per protocol, 25% per category'
+          : bucket === 'High-EV watch'
+            ? 'large TVL, odds below core bar; cap 8% per protocol'
+            : 'TVL under $100M, small-wallet efficient; cap 5% per protocol',
+      names: members.slice(0, 6).map((m) => m.name),
+      weightPct: members.length === 0 ? 0 : weight,
+    };
   });
 
   const chainCounts = new Map<string, number>();
@@ -771,6 +1264,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       source: snapshot.source,
       floorUsd: snapshot.floor_usd,
       totalProtocols: snapshot.protocols.length,
+      oddsUniverse: oddsModel.universeCount,
       watchlistCount: snapshot.watchlist.length,
       rankedCount: rows.length,
       accounting: [...accounting.entries()]
@@ -795,6 +1289,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         };
       })
       .sort((a, b) => b.ranked - a.ranked || (a.category < b.category ? -1 : 1)),
+    portfolio,
     rows,
   };
   return { board, radar };

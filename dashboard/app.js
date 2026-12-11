@@ -2,10 +2,11 @@
 // window.RADAR_DATA, which main.ts writes from the sealed snapshot.
 //
 // The stated model, in one place for the reader:
-//   value if launched = 10^(intercept + slope * (log10 TVL - 8)) * category peer factor,
-//     a Huber-robust size curve fit on protocols that record a token with a market cap.
-//   launch odds = logistic peer model (size, growth, age, chain footprint, category and
-//     chain token rates, 40-nearest-peer token rate), cross-validated AUC/Brier on the cover.
+//   value if launched = Huber two-knot spline in log10(TVL) + chain term + shrunk category
+//     adjustment, fit on target-matched token protocols (board-eligible, mcap >= $1M);
+//     P25/P75 from quantile fits, conformally widened. Full-universe error also published.
+//   launch odds = L2 logistic peer model (size, age splines, version flag, multi-scale
+//     peer token rates, chain-matrix SVD), repeated stratified CV AUC/Brier/ECE on the cover.
 //   expected value = value if launched x launch odds. The board ranks by expected value.
 // Protocols here "record no token" in DefiLlama's record; that is not proof none exists.
 
@@ -66,15 +67,20 @@
   }
 
   function renderCoverage() {
-    var chips = D.meta.accounting.map(function (a) {
-      return '<div class="cov-chip"><span class="n">' + a.count + '</span><span class="lbl">' + esc(a.reason) + '</span></div>';
-    }).join('');
+    var acct = D.meta.accounting.map(function (a) { return a.count + ' ' + esc(a.reason); }).join(' &middot; ');
+    function step(n, label, cls) {
+      return '<div class="fstep ' + (cls || '') + '"><span class="n">' + n + '</span><span class="lbl">' + label + '</span></div>';
+    }
     document.getElementById('coverage').innerHTML =
-      '<div class="cov-main"><span class="big">' + D.meta.totalProtocols + '</span>' +
-      '<span class="lbl">protocols accounted for<br>every slug in the snapshot</span></div>' +
-      chips +
-      '<div class="cov-chip ranked"><span class="n">' + D.meta.rankedCount + '</span>' +
-      '<span class="lbl">ranked pre-token candidates<br>watchlist ' + D.meta.watchlistCount + '/' + D.meta.watchlistCount + ' covered</span></div>';
+      '<div class="funnel">' +
+      step(D.meta.totalProtocols, 'snapshot protocols<br>every slug accounted', 'hero') +
+      '<span class="farrow">&rarr;</span>' +
+      step(D.meta.oddsUniverse, 'odds universe<br>wrapped/exchange out') +
+      '<span class="farrow">&rarr;</span>' +
+      step(D.meta.rankedCount, 'ranked candidates<br>with farm plans', 'ranked') +
+      '<span class="farrow">&rarr;</span>' +
+      step(D.meta.watchlistCount + '/' + D.meta.watchlistCount, 'watchlist covered<br>floor ' + money(D.meta.floorUsd)) +
+      '<div class="acct">set aside: ' + acct + '</div></div>';
   }
 
   function metric(value, label) {
@@ -84,42 +90,61 @@
   function renderEvidence() {
     var v = D.valueModel;
     var o = D.oddsModel;
-    var baseValue = Math.pow(10, v.intercept);
     document.getElementById('evidence').innerHTML =
-      '<div class="card"><h2>Value if launched <span class="sub">Huber size curve + category peers</span></h2>' +
-      '<div class="formula">value &asymp; ' + money(baseValue) + ' &times; (TVL / $100M)<sup>' + v.slope.toFixed(2) + '</sup> &times; peer factor</div>' +
+      '<div class="card"><h2>Value if launched <span class="sub">Huber spline + category peers, P25-P50-P75</span></h2>' +
+      '<div class="formula">log10 value = spline(log10 TVL) + chain + category</div>' +
       '<div class="metrics">' +
-      metric('&times;' + v.cvMedianFoldError.toFixed(1), 'median error, 5-fold CV') +
+      metric('&times;' + v.cvMedianFoldError.toFixed(2), 'median error, repeated 5-fold CV') +
+      metric('&times;' + v.walkForwardMedianFoldError.toFixed(2), 'walk-forward error (train &le;2024, test ' + v.walkForwardTest + ')') +
+      metric(pct(v.cvWithin2x), 'within 2&times; of actual (naive ratio &times;' + v.naiveCvMedianFoldError.toFixed(1) + ')') +
       metric(v.cvLogR2.toFixed(2), 'log-space R&sup2;, held out') +
-      metric(pct(v.cvWithin2x), 'within 2&times; of actual') +
-      metric('&times;' + v.walkForwardMedianFoldError.toFixed(1), 'walk-forward median error') +
       '</div>' +
-      '<p class="note">Fit on <strong>' + v.trainCount + ' protocols</strong> that record a token with a market cap ' +
-      '(' + v.excludedOutliers + ' ratio outliers excluded, disclosed). Chain count, growth and age terms were ' +
-      '<strong>dropped after held-out tests</strong>; they enter through odds instead.</p></div>' +
+      '<p class="note">Fit on <strong>' + v.trainCount + ' target-matched protocols</strong> (record a token, mcap &ge; $1M, ' +
+      'board-eligible; ' + v.excludedNonComparable + ' non-comparable + ' + v.excludedSmallMcap + ' sub-$1M + ' +
+      v.excludedRatioOutliers + ' ratio outliers excluded, disclosed). Same model on the full ' + v.fullCount +
+      '-row universe: CV &times;' + v.fullCvMedianFoldError.toFixed(2) + ', walk-forward &times;' +
+      v.fullWalkForwardMedianFoldError.toFixed(2) + ' — both errors published, scoping is auditable.</p></div>' +
 
       '<div class="card"><h2>Launch odds <span class="sub">peer-implied, 12-month proxy</span></h2>' +
-      '<div class="formula">logistic(size, growth, age, chains, peer token rates)</div>' +
+      '<div class="formula">logistic(size, age, version, peers, chain SVD)</div>' +
       '<div class="metrics">' +
-      metric(o.cvAuc.toFixed(3), 'AUC, repeated 5-fold CV') +
-      metric(o.cvBrier.toFixed(3), 'Brier score, held out') +
-      metric(String(o.universeCount), 'protocols in training universe') +
-      metric(pct(o.baseRate), 'base token rate') +
+      metric(o.cvAuc.toFixed(3), 'AUC, repeated stratified 5-fold CV') +
+      metric(o.cvBrier.toFixed(3), 'Brier, held out (' + pct(o.brierSkill) + ' skill vs base rate)') +
+      metric(pct(o.cvEce, 1), 'calibration error (ECE)') +
+      metric(String(o.universeCount), 'training universe, ' + pct(o.baseRate) + ' base rate') +
       '</div>' +
-      '<p class="note">Odds that a protocol with these features <strong>records a token among its peers</strong> ' +
-      '(40-nearest-peer rate included). Cross-sectional peer rate, used as the 12-month launch proxy; ' +
-      'calibration chart below.</p></div>' +
+      '<p class="note">Odds that a protocol with these features <strong>records a token among its peers</strong>. ' +
+      'Right-censoring named: young protocols are penalised for not having launched yet, so read odds as a ' +
+      'peer rate, not a promise. Brier = reliability ' + o.brierReliability.toFixed(3) + ' &minus; resolution ' +
+      o.brierResolution.toFixed(3) + ' + uncertainty ' + o.brierUncertainty.toFixed(3) + '.</p></div>' +
 
       '<div class="card"><h2>Ranking <span class="sub">expected value</span></h2>' +
-      '<div class="formula">EV = value &times; odds</div>' +
+      '<div class="formula">EV = P50 value &times; odds</div>' +
       '<div class="metrics">' +
       metric(String(D.meta.rankedCount), 'ranked, each with farm plan') +
       metric(D.meta.watchlistCount + '/' + D.meta.watchlistCount, 'watchlist covered') +
       metric(money(rows[0].expectedValue), 'top expected value') +
       metric(money(median(rows.map(function (r) { return r.expectedValue; }))), 'median expected value') +
       '</div>' +
-      '<p class="note">Board sorted by EV; the stated implied value <strong>is</strong> the expected value, ' +
-      'with both components shown per row. Click any row for its farm plan.</p></div>';
+      '<p class="note">Board sorted by EV; whiskers show the <strong>P25-P75 value range</strong> (' +
+      pct(v.whiskerCoverage) + ' measured out-of-fold coverage). Click any row for traceable math + farm plan.</p></div>';
+  }
+
+  function renderTerms() {
+    var v = D.valueModel;
+    var o = D.oddsModel;
+    function chip(label, kept, delta) {
+      return '<span class="term"><span class="' + (kept ? 'kept' : 'dropped') + '">' + (kept ? 'KEPT' : 'DROPPED') +
+        '</span> <b>' + esc(label) + '</b> ' + delta + '</span>';
+    }
+    var oddsChips = o.termTests.map(function (t) {
+      return chip(t.term, t.kept, (t.deltaAuc >= 0 ? '+' : '') + t.deltaAuc.toFixed(3) + ' AUC');
+    }).join('');
+    var valueChips = v.termTests.map(function (t) {
+      return chip(t.term, t.kept, (t.deltaCvFold >= 0 ? '+' : '') + t.deltaCvFold.toFixed(2) + ' CV fold err');
+    }).join('');
+    document.getElementById('terms').innerHTML =
+      '<h3>Terms tested, exact &Delta;CV</h3>' + oddsChips + valueChips;
   }
 
   // ------------------------------------------------------------ charts
@@ -138,13 +163,23 @@
         '<line x1="' + L + '" y1="' + Y(t) + '" x2="' + (W - R) + '" y2="' + Y(t) + '" stroke="#16233c"/>' +
         '<text x="' + (L - 6) + '" y="' + (Y(t) + 4) + '" fill="#5d718f" font-size="11" text-anchor="end">' + tickLabel[t] + '</text>';
     });
-    // fit line: log10 value = intercept + slope * (log10 TVL - 8)
-    var fy = function (x) { return v.intercept + v.slope * (x - 8); };
-    s += '<line x1="' + X(x0) + '" y1="' + Y(fy(x0)) + '" x2="' + X(x1) + '" y2="' + Y(fy(x1)) +
-      '" stroke="#22d3ee" stroke-width="2.5"/>';
+    // spline curve at the median chain term, with a 2x band either side
+    var fy = function (x) {
+      var lt = x - 8;
+      return v.beta[0] + v.beta[1] * lt + v.beta[2] * Math.max(0, lt + 1) +
+        v.beta[3] * Math.max(0, lt - 0.3) + v.beta[4] * v.curveChainTerm;
+    };
+    var band = function (shift) {
+      var pts = [];
+      for (var x = x0; x <= x1; x += 0.2) pts.push(X(x).toFixed(1) + ',' + Y(fy(x) + shift).toFixed(1));
+      return pts.join(' ');
+    };
+    s += '<polygon points="' + band(Math.log10(2)) + ' ' + band(-Math.log10(2)).split(' ').reverse().join(' ') +
+      '" fill="rgba(34,211,238,0.10)"/>';
+    s += '<polyline points="' + band(0) + '" fill="none" stroke="#22d3ee" stroke-width="2.5"/>';
     v.scatter.forEach(function (pt) {
       s += '<circle cx="' + X(pt[0]).toFixed(1) + '" cy="' + Y(pt[1]).toFixed(1) +
-        '" r="2.6" fill="rgba(143,163,191,0.55)"/>';
+        '" r="' + (pt[2] ? 3.4 : 2.6) + '" fill="' + (pt[2] ? 'rgba(251,191,36,0.85)' : 'rgba(143,163,191,0.55)') + '"/>';
     });
     rows.filter(function (r) { return r.watchlist; }).forEach(function (r) {
       var cx = X(Math.log10(r.tvl)), cy = Y(Math.log10(r.valueIfLaunched));
@@ -153,7 +188,7 @@
         ' Z" fill="#fbbf24" stroke="#060a13" stroke-width="0.7"/>';
     });
     s += '<text x="' + (W - R) + '" y="' + (T + 12) + '" fill="#8fa3bf" font-size="11.5" text-anchor="end">' +
-      'grey: actual market caps &middot; cyan: fitted curve &middot; amber: watchlist implied values</text>';
+      'grey: train &middot; amber: walk-forward test &middot; band: 2&times; &middot; diamonds: watchlist P50';
     s += '</svg>';
     return s;
   }
@@ -175,10 +210,12 @@
     s += '<polyline points="' + pts + '" fill="none" stroke="#2dd4bf" stroke-width="2.5"/>';
     D.oddsModel.calibration.forEach(function (bin) {
       s += '<circle cx="' + X(bin[0]).toFixed(1) + '" cy="' + Y(bin[1]).toFixed(1) +
-        '" r="4" fill="#2dd4bf" stroke="#060a13"/>';
+        '" r="4" fill="#2dd4bf" stroke="#060a13"/>' +
+        '<text x="' + X(bin[0]).toFixed(1) + '" y="' + (Y(bin[1]) - 8).toFixed(1) +
+        '" fill="#5d718f" font-size="9.5" text-anchor="middle">n=' + bin[2] + '</text>';
     });
     s += '<text x="' + (W - R) + '" y="' + (T + 12) + '" fill="#8fa3bf" font-size="11.5" text-anchor="end">' +
-      'predicted vs observed, out-of-fold deciles</text>';
+      'out-of-fold deciles, n per bin';
     s += '</svg>';
     return s;
   }
@@ -186,7 +223,7 @@
   function renderCharts() {
     document.getElementById('charts').innerHTML =
       '<div class="chart-card"><h3>Value model fit</h3><div class="cap">Market cap vs TVL for the ' +
-      D.valueModel.trainCount + ' training protocols; watchlist implied values sit on the same curve.</div>' +
+      D.valueModel.trainCount + ' target-matched training protocols; amber dots are the walk-forward test years.</div>' +
       scatterChart() + '</div>' +
       '<div class="chart-card"><h3>Odds calibration</h3><div class="cap">Held-out predictions by decile; ' +
       'points on the diagonal mean stated odds match observed peer rates.</div>' +
@@ -231,6 +268,16 @@
       html += '<option value="' + esc(value) + '"' + (value === current ? ' selected' : '') + '>' + esc(label) + '</option>';
     });
     return html;
+  }
+
+  function whisker(r) {
+    var lo = Math.log10(Math.max(r.valueP25, 1)), mid = Math.log10(Math.max(r.valueIfLaunched, 1)),
+      hi = Math.log10(Math.max(r.valueP75, 1));
+    var span = Math.max(hi - lo, 0.01);
+    var left = 4, width = 92;
+    var dotPos = left + width * ((mid - lo) / span);
+    return '<div class="whisker"><div class="range" style="left:' + left + '%;width:' + width + '%"></div>' +
+      '<div class="dot" style="left:' + dotPos.toFixed(1) + '%"></div></div>';
   }
 
   function renderBoard() {
@@ -281,11 +328,12 @@
         (r.watchlist ? '<span class="badge">WATCHLIST</span>' : '') +
         '<div class="psub">' + esc(r.chains.slice(0, 3).join(' \u00b7 ') || 'chain unlisted') +
         (r.chains.length > 3 ? ' +' + (r.chains.length - 3) + ' more' : '') + '</div></td>' +
-        '<td class="left cat">' + esc(r.category) + '</td>' +
+        '<td class="left cat">' + esc(r.category) + '<div class="vtag">' + esc(r.viability) + '</div></td>' +
         '<td>' + money(r.tvl) + '</td>' +
         '<td>' + change + '</td>' +
         '<td>' + age + '</td>' +
-        '<td>' + money(r.valueIfLaunched) + '</td>' +
+        '<td>' + money(r.valueIfLaunched) + whisker(r) +
+        '<div class="range-lbl">' + money(r.valueP25) + ' - ' + money(r.valueP75) + '</div></td>' +
         '<td class="odds-cell"><span class="odds-pct">' + pct(r.odds) + '</span>' +
         '<div class="odds-bar"><div class="odds-fill" style="width:' + Math.round(r.odds * 100) + '%"></div></div></td>' +
         '<td class="ev">' + money(r.expectedValue) + '</td></tr>';
@@ -338,6 +386,25 @@
   }
 
   // ------------------------------------------------------------ detail
+  function traceMath(r) {
+    var v = D.valueModel;
+    var lt = Math.log10(r.tvl) - 8;
+    var spline = v.beta[0] + v.beta[1] * lt + v.beta[2] * Math.max(0, lt + 1) + v.beta[3] * Math.max(0, lt - 0.3);
+    var chainTerm = v.beta[4] * Math.log10(1 + r.chains.length);
+    var catAdj = v.peerWeight * (v.categoryResidual[r.category] || 0);
+    var sharePpm = (r.ticketUsd / r.tvl) * 1e6;
+    var scenario = 0.05 * r.valueIfLaunched * (r.ticketUsd / r.tvl);
+    return 'spline(TVL ' + money(r.tvl) + ') = ' + spline.toFixed(3) +
+      ' &nbsp;+&nbsp; chain term (' + r.chains.length + ' chains) ' + chainTerm.toFixed(3) +
+      ' &nbsp;+&nbsp; category adj. (' + esc(r.category) + ') ' + catAdj.toFixed(3) +
+      '<br>= log10 P50 value ' + (spline + chainTerm + catAdj).toFixed(3) + ' &rarr; <b>' + money(r.valueIfLaunched) +
+      '</b> &nbsp;(P25-P75 ' + money(r.valueP25) + '-' + money(r.valueP75) + ', quantile fits, conformally widened)' +
+      '<br>EV = ' + money(r.valueIfLaunched) + ' &times; ' + pct(r.odds) + ' odds = <b>' + money(r.expectedValue) + '</b>' +
+      '<br>ticket ' + money(r.ticketUsd) + ' = ' + (sharePpm >= 100 ? (sharePpm / 10000).toFixed(2) + '%' : sharePpm.toFixed(1) + ' ppm') +
+      ' of TVL; 5%-of-supply pro-rata scenario at P50 &asymp; ' + money(scenario) + ' before odds (' +
+      esc(r.viability) + ')';
+  }
+
   function renderDetail(slug) {
     var r = bySlug[slug];
     if (!r) { state.detail = null; renderBoard(); return; }
@@ -383,6 +450,9 @@
       stat(String(r.chains.length), 'Chains') +
       '</div>' +
 
+      '<div class="panel" style="margin-top:11px"><h3>Traceable math — every number from the snapshot</h3>' +
+      '<div class="math">' + traceMath(r) + '</div></div>' +
+
       '<div class="detail-cols">' +
       '<div class="panel"><h3>Farm plan — concrete steps, costed</h3><ol class="farm">' +
       r.farmSteps.map(function (step) { return '<li>' + esc(step) + '</li>'; }).join('') +
@@ -397,27 +467,44 @@
   }
 
   // ------------------------------------------------------------ methodology
+  function renderPortfolio() {
+    document.getElementById('portfolio').innerHTML =
+      '<h3>Sample portfolio across the top 40 — how the board becomes positions</h3><div class="pgrid">' +
+      D.portfolio.map(function (b) {
+        return '<div class="pbucket"><span class="pw">' + b.weightPct + '%</span><span class="pb">' + esc(b.bucket) +
+          '</span><div class="pr">' + esc(b.rule) + '. On a $10k bankroll that is ' + money(b.weightPct * 100) +
+          ' in this bucket.</div><div class="pn">' + b.names.map(esc).join(' &middot; ') + '</div></div>';
+      }).join('') + '</div>';
+  }
+
   function renderMethod() {
     var v = D.valueModel, o = D.oddsModel;
     document.getElementById('method').innerHTML =
-      '<h3>Methodology and honest limits</h3>' +
-      '<p><strong>Universe.</strong> All ' + D.meta.totalProtocols + ' snapshot protocols are accounted for above. ' +
+      '<h3>Methodology, integrity and honest limits</h3>' +
+      '<p><strong>Universe.</strong> All ' + D.meta.totalProtocols + ' snapshot protocols are accounted for in the funnel above. ' +
       'Ranked rows record no token and are not wrapped, staked, bridged or versioned products of one that trades; ' +
       'the ' + D.meta.watchlistCount + '-protocol watchlist (TVL at or above ' + money(D.meta.floorUsd) + ') is covered in full, ' +
       'and the board extends below the floor because early finds are the point of a radar.</p>' +
-      '<p><strong>Value model.</strong> Huber-robust log-log size curve fit on ' + v.trainCount +
-      ' protocols that record a token with a market cap, plus a shrunk category peer adjustment. ' +
-      'Held-out median error is &times;' + v.cvMedianFoldError.toFixed(1) + ' (5-fold CV) and &times;' +
-      v.walkForwardMedianFoldError.toFixed(1) + ' walk-forward: implied values are order-of-magnitude claims, ' +
-      'useful for ranking, not price targets. Only 128 of 416 token-recording protocols carry a market cap in the ' +
-      'snapshot, so the fit leans toward larger, listed tokens.</p>' +
-      '<p><strong>Odds model.</strong> Logistic peer model over ' + o.universeCount + ' protocols (wrapped/staked/' +
-      'bridged categories and exchange products excluded, since their recorded token describes an underlying asset). ' +
-      'Repeated 5-fold CV AUC ' + o.cvAuc.toFixed(3) + ', Brier ' + o.cvBrier.toFixed(3) + '. The label is "records a token ' +
-      'in this snapshot", so odds are a cross-sectional peer rate used as a 12-month launch proxy, not a promise.</p>' +
+      '<p><strong>Value model.</strong> Huber two-knot spline in log10(TVL) + chain term + shrunk category adjustment, fit on ' +
+      v.trainCount + ' target-matched protocols (record a token, mcap &ge; $1M, board-eligible). A residual audit of v1 showed the ' +
+      'worst errors were non-comparable rows (bridges, CEX, versioned deployments, sub-$1M caps); they are excluded and counted, ' +
+      'and the full-universe error is published beside the matched one (CV &times;' + v.fullCvMedianFoldError.toFixed(2) +
+      ' vs &times;' + v.cvMedianFoldError.toFixed(2) + '). Implied values are order-of-magnitude claims for ranking, not price targets. ' +
+      'P25-P75 whiskers are quantile fits widened out of fold to ' + pct(v.whiskerCoverage) + ' measured coverage.</p>' +
+      '<p><strong>Odds model.</strong> L2 logistic regression over ' + o.universeCount + ' protocols (wrapped/staked/bridged ' +
+      'categories and exchange products excluded). Features: size, age splines, version-marker flag, multi-scale peer token rates ' +
+      '(k=10/25/40/80, chain-Jaccard variant), chain-matrix SVD. Category rate encodings and growth transforms were tested and ' +
+      'dropped on held-out evidence (terms strip). Repeated stratified 5-fold CV: AUC ' + o.cvAuc.toFixed(3) + ', Brier ' +
+      o.cvBrier.toFixed(3) + ' (' + pct(o.brierSkill) + ' skill vs base rate), ECE ' + pct(o.cvEce, 1) + '. All encodings, peer ' +
+      'rates and SVD components are refit inside each fold — no leakage.</p>' +
+      '<p><strong>Right-censoring.</strong> The label is "records a token in this snapshot", so a young protocol that will launch ' +
+      'next year counts as a negative today. Odds are therefore a cross-sectional peer rate used as a 12-month launch proxy; ' +
+      'they understate young, fast-growing protocols and overstate old ones that never launched. Farm-plan urgency and ' +
+      'kill-switches are written with that bias in mind.</p>' +
       '<p><strong>Language.</strong> A ranked protocol <strong>records no token</strong> in DefiLlama&rsquo;s record; ' +
       'the snapshot is not proof that none exists. Implied values are this radar&rsquo;s own claim. ' +
-      'Farm plans assume one wallet doing real usage; nothing here is financial advice.</p>';
+      'Farm plans assume one wallet doing real usage; the 5%-of-supply figure is a labelled scenario, never an invented ' +
+      'campaign or points multiplier. Nothing here is financial advice.</p>';
   }
 
   // ------------------------------------------------------------ boot
@@ -430,7 +517,9 @@
   renderMeta();
   renderCoverage();
   renderEvidence();
+  renderTerms();
   renderCharts();
+  renderPortfolio();
   renderMethod();
   render();
   window.addEventListener('hashchange', render);

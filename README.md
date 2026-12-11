@@ -10,12 +10,13 @@ It reads the sealed DefiLlama snapshot, accounts for every protocol in it, and r
 pre-token candidates by expected value — value if launched × peer-implied launch odds —
 each with a concrete, costed farm plan.
 
-- **Value model:** Huber-robust log-log size curve fit on protocols that record a token with
-  a market cap, plus a shrunk category peer adjustment. Validated with 5-fold cross-validation
-  and a walk-forward split; error metrics are published on the dashboard cover.
-- **Odds model:** logistic peer model (size, growth, age, chain footprint, category/chain
-  token rates, 40-nearest-peer token rate), validated with repeated 5-fold cross-validation;
-  AUC, Brier score and a calibration chart are on the cover.
+- **Value model:** Huber two-knot spline in log10(TVL) + chain term + shrunk category
+  adjustment, fit on 76 target-matched protocols (record a token, mcap >= $1M, board-eligible);
+  P25/P75 whiskers from quantile fits, conformally widened. Repeated 5-fold CV median error
+  x2.39, walk-forward x2.13; the full-universe error (CV x3.52) is published beside it.
+- **Odds model:** L2 logistic peer model (size, age splines, version-marker flag, multi-scale
+  peer token rates, chain-matrix SVD), repeated stratified 5-fold CV AUC 0.818, Brier 0.171
+  (29% skill vs base rate), ECE 4.4%. Terms tested with exact delta-CV are on the cover.
 - **Coverage:** all 758 snapshot protocols accounted for with reasons; 198 ranked, including
   the full 40-protocol watchlist and early candidates below the floor.
 - **Dashboard:** static, no network — evidence-first cover, validation charts, sortable and
