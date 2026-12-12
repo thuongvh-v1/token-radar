@@ -1401,7 +1401,7 @@ export interface RankedProtocol {
   expectedValue: number;
 }
 
-function farmPlan(r: RankedProtocol, asOfMs: number, rank: number): string[] {
+function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
   const p = r.protocol;
   const book = playbookFor(p.category);
   const pick = <T,>(variants: T[], salt: number): T => variants[(hashOf(p.slug, salt) % variants.length) as number] as T;
@@ -1538,10 +1538,7 @@ function farmPlan(r: RankedProtocol, asOfMs: number, rank: number): string[] {
   const steps = [setup, core[book] + coreNote, dilution];
   if (tierStep !== null) steps.push(tierStep);
   steps.push(cadence[book], presence, killSwitch, readiness);
-  // Below the top 40 the plan keeps its costed spine (setup, core action, dilution
-  // math, kill-switch, readiness) and drops the cadence/presence/tier elaboration:
-  // same numbers, leaner board. Top-40 plans keep full depth.
-  return rank <= 40 ? steps : [setup, core[book] + coreNote, dilution, killSwitch, readiness];
+  return steps;
 }
 
 // ------------------------------------------------------------------ board
@@ -1656,7 +1653,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   candidates.forEach((r, i) => {
     const implied = Math.max(1, Math.min(Math.round(r.expectedValue), previousImplied));
     previousImplied = implied;
-    const farmSteps = farmPlan(r, asOfMs, i + 1);
+    const farmSteps = farmPlan(r, asOfMs);
     board.push({ slug: r.protocol.slug, name: r.protocol.name, rank: i + 1, implied_value_usd: implied, farm_steps: farmSteps });
     const age = ageYears(r.protocol, asOfMs);
     rows.push({
