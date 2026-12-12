@@ -1,10 +1,10 @@
 // Token Launch Radar — dashboard logic. Static, no network; renders window.RADAR_DATA.
 //
-// Stated model: value = LAD (tau 0.5) spline in log10(TVL) + chain + shrunk category
-// adjustment on target-matched protocols; P25/P75 same family, widened OOF; full-universe
-// error beside the matched one. Odds = L2 logistic (size, log-age^2, flags, peer rates,
-// chain SVD) + depth-1 stumps + temperature, all fit OOF; every term ablated (strip).
-// EV = P50 value x odds; board ranks by EV.
+// Value = quantile (tau 0.47) spline in log10(TVL) + chain term capped at four chains
+// + shrunk category adjustment, target-matched; P25/P75 same family, widened OOF;
+// full-universe error beside the matched one. Odds = L2 logistic (size, flags, peer
+// rates, chain SVD, calendar + chain-cohort era) + stumps + temperature, fit OOF;
+// every term ablated (strip shows CV and WF deltas together). EV = centre x odds.
 // Protocols "record no token" (DefiLlama); not proof none exists.
 
 (() => {
@@ -14,7 +14,7 @@
   rows.forEach(r => { bySlug[r.slug] = r; });
 
   // formatting
-  const money = usd =>
+  const money = usd => usd < 0 ? '-$' + Math.abs(usd).toFixed(0) :
     usd >= 1e9 ? '$' + (usd / 1e9).toFixed(2) + 'B' :
     usd >= 1e6 ? '$' + (usd / 1e6).toFixed(usd >= 1e8 ? 0 : 1) + 'M' :
     usd >= 1e3 ? '$' + (usd / 1e3).toFixed(0) + 'k' :
@@ -32,10 +32,10 @@
   const ticket = r => '$' + r.ticketUsd.toLocaleString('en-US');
 
   // state
-  const state = { q: '', cat: '', chain: '', tvl: '', odds: '', watch: false, slice: '', sort: 'rank', dir: 1, detail: null };
+  const state = { q: '', cat: '', chain: '', tvl: '', odds: '', watch: false, slice: '', sort: 'rank', dir: 1, detail: null, farm: null };
   function parseHash() {
     const hash = location.hash.replace(/^#/, '');
-    state.detail = null;
+    state.detail = null; state.farm = null;
     if (!hash) return;
     if (hash === 'filtered') { state.slice = 'small-high'; return; }
     hash.split('&').forEach(pair => {
@@ -43,6 +43,7 @@
       if (eq < 0) return;
       const key = pair.slice(0, eq), value = decodeURIComponent(pair.slice(eq + 1));
       if (key === 'detail') state.detail = value;
+      else if (key === 'farm') state.farm = value;
       else if (key === 'watch') state.watch = value === '1';
       else if (key in state) state[key] = value;
     });
@@ -79,11 +80,11 @@
     `<text x="${L - 5}" y="${Y(t) + 4}" fill="#5d718f" font-size="11" text-anchor="end">${label(t)}</text>`).join('');
 
   function scatterChart() {
-    const v = D.valueModel, W = 780, H = 118, L = 46, R = 10, T = 8, B = 20;
+    const v = D.valueModel, W = 760, H = 96, L = 46, R = 10, T = 8, B = 20;
     const X = x => L + (x - 6.6) / 3.5 * (W - L - R);
     const Y = y => T + (1 - (y - 6.4) / 3.9) * (H - T - B);
     const tickLabel = { 7: '$10M', 8: '$100M', 9: '$1B', 10: '$10B' };
-    let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Value model fit chart">` +
+    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Value model fit chart">` +
       axes([7, 8, 9, 10], X, Y, W, H, L, R, T, B, t => tickLabel[t]);
     const fy = x => {
       const lt = x - 8;
@@ -111,9 +112,9 @@
   }
 
   function calibrationChart() {
-    const W = 560, H = 118, L = 38, R = 10, T = 8, B = 20;
+    const W = 560, H = 96, L = 38, R = 10, T = 8, B = 20;
     const X = x => L + x * (W - L - R), Y = y => T + (1 - y) * (H - T - B);
-    let s = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Odds calibration chart">` +
+    let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Odds calibration chart">` +
       axes([0, 0.25, 0.5, 0.75, 1], X, Y, W, H, L, R, T, B, t => pct(t));
     // 90% finite-sample binomial band: where a perfect oracle's rates land at this n.
     const bins = D.oddsModel.calibration;
@@ -135,25 +136,23 @@
   function renderEvidence() {
     const v = D.valueModel, o = D.oddsModel;
     $('evidence').innerHTML =
-      `<div class="card"><h2>Value if launched <span class="sub">LAD spline + peers, P25-P50-P75</span></h2>` +
-      `<div class="formula">log10 value = LAD spline(log10 TVL) + chain + category</div><div class="metrics">` +
+      `<div class="card"><h2>Value if launched <span class="sub">quantile spline + peers, P25-centre-P75</span></h2>` +
+      `<div class="formula">log10 value = tau-0.47 spline(log10 TVL) + capped chain + category</div><div class="metrics">` +
       metric('&times;' + v.cvMedianFoldError.toFixed(2), 'median error, 5-fold CV') +
       metric('&times;' + v.walkForwardMedianFoldError.toFixed(2), `walk-forward (n=${v.walkForwardTest})`) +
       metric(pct(v.cvWithin2x, 1), `within 2&times; (naive &times;${v.naiveCvMedianFoldError.toFixed(1)})`) +
-      metric(v.cvLogR2.toFixed(2), 'log-space R&sup2;, held out') +
+      metric('+' + pct(v.pinballSkill), 'pinball skill vs naive quantiles') +
       metric(pct(v.whiskerCoverage, 1), 'IQR held-out (50% target)') +
       `</div>${scatterChart()}` +
       `<p class="note">Fit on <strong>${v.trainCount} target-matched protocols</strong> (token recorded, mcap &ge; $1M; ` +
       `${v.excludedNonComparable} non-comparable + ${v.excludedSmallMcap} sub-$1M + ` +
       `${v.excludedRatioOutliers} outliers excluded as scope definitions).<br>` +
       `<span class="muted-small">Full ${v.fullCount}-row universe: CV &times;${v.fullCvMedianFoldError.toFixed(2)}, ` +
-      `WF &times;${v.fullWalkForwardMedianFoldError.toFixed(2)} — full-universe errors published alongside.<br>` +
-      `Error by TVL tier (same OOF): ` +
-      v.tierErrors.map(t => `${t.tier} &times;${t.medianFold.toFixed(2)} (${pct(t.within2x)} within 2&times;, n=${t.n})`).join(' &middot; ') +
-      `.</span></p></div>` +
+      `WF &times;${v.fullWalkForwardMedianFoldError.toFixed(2)} — full-universe errors published alongside; ` +
+      `tier-stratified error in methodology.</span></p></div>` +
 
       `<div class="card"><h2>Launch odds <span class="sub">logistic + stumps, temperature-scaled</span></h2>` +
-      `<div class="formula">logistic(size, log-age&sup2;, peers, SVD, era) + stumps, T=${o.temperature.toFixed(2)}</div><div class="metrics">` +
+      `<div class="formula">logistic(size, peers, SVD, era) + stumps, T=${o.temperature.toFixed(2)}</div><div class="metrics">` +
       metric(o.cvAuc.toFixed(3), 'AUC, repeated CV') +
       metric(o.cvBrier.toFixed(3), `Brier (${pct(o.brierSkill)} skill vs base)`) +
       metric((o.calibrationBias >= 0 ? '+' : '') + (o.calibrationBias * 100).toFixed(1) + 'pp', 'calib. bias') +
@@ -171,9 +170,12 @@
   function renderTerms() {
     const chip = (label, kept, delta) =>
       `<span class="term"><span class="${kept ? 'kept' : 'dropped'}">${kept ? '&#10003;' : '&#10007;'}</span> <b>${esc(label)}</b> ${delta}</span>`;
-    $('terms').innerHTML = '<h3>Terms tested &#10003; kept &#10007; dropped, &Delta;CV</h3>' +
-      D.oddsModel.termTests.map(t => chip(t.term, t.kept, (t.deltaAuc >= 0 ? '+' : '') + t.deltaAuc.toFixed(3) + ' AUC')).join('') +
-      D.valueModel.termTests.map(t => chip(t.term, t.kept, (t.deltaCvFold >= 0 ? '+' : '') + t.deltaCvFold.toFixed(2) + ' CV fold')).join('');
+    $('terms').innerHTML = '<h3>Terms tested &#10003; kept &#10007; dropped, &Delta; vs shipped</h3>' +
+      D.oddsModel.termTests.filter(t => t.kept || Math.abs(t.deltaAuc) >= 0.0005)
+        .map(t => chip(t.term, t.kept, (t.deltaAuc >= 0 ? '+' : '') + t.deltaAuc.toFixed(3) + ' AUC')).join('') +
+      D.valueModel.termTests.map(t => chip(t.term, t.kept,
+        (t.deltaCvFold >= 0 ? '+' : '') + t.deltaCvFold.toFixed(2) + ' CV / ' +
+        (t.deltaWfFold >= 0 ? '+' : '') + t.deltaWfFold.toFixed(2) + ' WF')).join('');
   }
 
   // Desk picks: three farmer questions, answered from the board itself.
@@ -221,17 +223,23 @@
     value: r => -r.valueIfLaunched, odds: r => -r.odds, ev: r => -r.expectedValue, yield5k: r => -yield5k(r)
   };
 
-  /** Specific lead action per row: category + chain + ticket. */
+  /** Lead action: archetype, category mechanics, chain, ticket, momentum, odds. */
   function leadAction(r) {
     const t = `<b>${ticket(r)}</b>`, chain = esc(r.chains[0] || 'Ethereum');
+    const mom = r.change7d == null ? '' : r.change7d >= 10 ? `, TVL hot +${r.change7d.toFixed(0)}%/7d`
+      : r.change7d <= -10 ? `, TVL cooling ${r.change7d.toFixed(0)}%/7d` : '';
+    if (r.archetype === 'Watch only')
+      return `Probe only at ${pct(r.odds)} odds: minimal ${chain} position, monthly review${mom}`;
+    if (r.archetype === 'Eligibility only')
+      return `Eligibility farm: minimum ${t} on ${chain}, breadth over size${mom}`;
     const actions = [
-      `Split ${t} across 2 vaults, 60/40 core/satellite`,
+      `Split ${t} across 2 ${chain} vaults, 60/40 core/satellite`,
       `LP ${t} in deepest ${chain} pools + 3-5 swaps/wk`,
-      `Supply ${t} stable, borrow &le;50%, keep HF &gt;1.8`,
-      `Deposit ${t} flagship strategy, auto-compound`,
+      `Supply ${t} stable on ${chain}, borrow &le;50%, HF &gt;1.8`,
+      `Deposit ${t} flagship ${chain} strategy, auto-compound`,
       `KYC onboard, place ${t}, hold a full cycle`,
-      `Maker volume weekly on ${t}, cap fee burn`,
-      `Stake/delegate ${t}, compound, vote`,
+      `Maker volume weekly on ${t} (${chain}), cap fee burn`,
+      `Stake/delegate ${t} on ${chain}, compound, vote`,
       `Bridge ${t} to ${chain}, use 3+ native apps weekly`
     ];
     const byCat = {
@@ -242,7 +250,10 @@
       'Prediction Market': 5, 'Interest Rate Derivatives': 5, 'Restaking': 6, 'Staking Pool': 6,
       'Collateral Markets': 6, 'Anchor BTC': 6, 'Decentralized BTC': 6
     };
-    return actions[byCat[r.category] ?? 7];
+    const base = actions[byCat[r.category] ?? 7];
+    return r.archetype === 'Small-wallet early'
+      ? `${base}; scale on evidence at ${pct(r.odds)} odds${mom}`
+      : `${base}${mom}`;
   }
 
   const options = (values, current, allLabel) =>
@@ -251,12 +262,13 @@
       return `<option value="${esc(value)}"${value === current ? ' selected' : ''}>${esc(label)}</option>`;
     }).join('');
 
+  // Whiskers share one log scale ($1M-$250M) across every row: bar position is the
+  // value level, bar length the P25-P75 uncertainty, dot the centre estimate.
+  const whiskerPos = usd => Math.max(0, Math.min(100, (Math.log10(Math.max(usd, 1)) - 6) / 2.4 * 100));
   function whisker(r) {
-    const lo = Math.log10(Math.max(r.valueP25, 1)), mid = Math.log10(Math.max(r.valueIfLaunched, 1)),
-      hi = Math.log10(Math.max(r.valueP75, 1));
-    const dotPos = 4 + 92 * (mid - lo) / Math.max(hi - lo, 0.01);
-    return `<div class="whisker"><div class="range" style="left:4%;width:92%"></div>` +
-      `<div class="dot" style="left:${dotPos.toFixed(1)}%"></div></div>`;
+    const lo = whiskerPos(r.valueP25), mid = whiskerPos(r.valueIfLaunched), hi = whiskerPos(r.valueP75);
+    return `<div class="whisker"><div class="range" style="left:${lo.toFixed(1)}%;width:${Math.max(hi - lo, 1).toFixed(1)}%"></div>` +
+      `<div class="dot" style="left:${mid.toFixed(1)}%"></div></div>`;
   }
 
   function sliceKpi(list) {
@@ -308,7 +320,7 @@
     const strip = `<tr class="strip-row"><td colspan="${colCount}">` +
       `<span class="amber">Top-40 portfolio:</span> <b>Core 50%</b> &middot; <b>High-EV watch 30%</b> &middot; ` +
       `<b>Small-cap asymmetric 20%</b> on $10k, caps below &middot; <b>${rows.length} ranked</b>, median EV ${money(medEv)} &middot; ` +
-      `*Yield/$5k = 5% pro-rata scenario &times; odds, before gas. ` +
+      `*Yield/$5k = 5% pro-rata scenario &times; odds, before gas. Whiskers: shared log scale $1M-$250M. ` +
       (list.length > 9 ? `${list.length - 9} more below — filter, sort, or click a row.` : '') +
       '</td></tr>';
 
@@ -370,17 +382,17 @@
   function valueMath(r) {
     const v = D.valueModel, lt = Math.log10(r.tvl) - 8;
     const spline = v.beta[0] + v.beta[1] * lt + v.beta[2] * Math.max(0, lt + 1) + v.beta[3] * Math.max(0, lt - 0.3);
-    const chainTerm = v.beta[4] * Math.log10(1 + r.chains.length);
+    const chainTerm = v.beta[4] * Math.log10(1 + Math.min(r.chains.length, 4));
     const catAdj = v.peerWeight * (v.categoryResidual[r.category] || 0);
     const sharePpm = r.ticketUsd / r.tvl * 1e6;
     const scenario = 0.05 * r.valueIfLaunched * r.ticketUsd / r.tvl;
-    return `LAD spline(TVL ${money(r.tvl)}) = ${spline.toFixed(3)}<br>` +
-      `+ chain term (${r.chains.length} chains) ${chainTerm.toFixed(3)} &nbsp;+ category adj. (${esc(r.category)}) ${catAdj.toFixed(3)}<br>` +
-      `= log10 P50 value ${(spline + chainTerm + catAdj).toFixed(3)} &rarr; <b>${money(r.valueIfLaunched)}</b><br>` +
+    return `tau-0.47 spline(TVL ${money(r.tvl)}) = ${spline.toFixed(3)}<br>` +
+      `+ capped chain term (${r.chains.length} chains, cap 4) ${chainTerm.toFixed(3)} &nbsp;+ category adj. (${esc(r.category)}) ${catAdj.toFixed(3)}<br>` +
+      `= log10 centre value ${(spline + chainTerm + catAdj).toFixed(3)} &rarr; <b>${money(r.valueIfLaunched)}</b><br>` +
       `P25-P75 ${money(r.valueP25)}-${money(r.valueP75)} (quantile fits, widened, ${pct(v.whiskerCoverage)} OOF coverage)<br>` +
       `EV = ${money(r.valueIfLaunched)} &times; ${pct(r.odds)} odds = <b>${money(r.expectedValue)}</b><br>` +
       `ticket ${ticket(r)} = ${sharePpm >= 100 ? (sharePpm / 10000).toFixed(2) + '%' : sharePpm.toFixed(1) + ' ppm'} of TVL; ` +
-      `5% pro-rata at P50 &asymp; ${money(scenario)} pre-odds (${esc(r.viability)})`;
+      `5% pro-rata at centre &asymp; ${money(scenario)} pre-odds (${esc(r.viability)}, ${esc(r.archetype)})`;
   }
 
   function oddsWaterfall(r) {
@@ -452,8 +464,18 @@
       '</tbody></table>';
   }
 
+  /** Base-scenario net on $5k from the same ledger math the detail page prints. */
+  function baseNet5k(r) {
+    return 0.06 * r.valueIfLaunched * 5000 / r.tvl - gasRoundTrip(r.chains[0] || 'Ethereum') - 50;
+  }
+
   function verdict(r) {
-    const stance = r.odds >= 0.55 ? 'Farm it now at the stated ticket; let duration compound.'
+    const net = baseNet5k(r);
+    // Hard-wired to the costed ledger: a negative Base net never reads as "farm now".
+    const stance = net < 0
+      ? `Skip pro-rata TVL farming at $5k — Base scenario nets ${money(net)} after drag; ` +
+        `farm eligibility and duration at the minimum ticket, or wait for a published program.`
+      : r.odds >= 0.55 ? 'Farm it now at the stated ticket; let duration compound.'
       : r.odds >= 0.4 ? 'Farm within two weeks; odds justify a real position, not a test.'
       : r.odds >= 0.25 ? 'Small test position now; scale only on fresh evidence.'
       : 'Minimal presence, review monthly; capital works harder higher on the board.';
@@ -462,8 +484,9 @@
       : r.viability === 'Balanced'
         ? `At ${money(r.tvl)} TVL a ${ticket(r)} ticket is visible without being crowded out.`
         : `At ${money(r.tvl)} TVL this is small-wallet territory: low dilution, early duration is the asset.`;
-    return `${stance} ${crowd} EV ${money(r.expectedValue)} is ${(r.expectedValue / medEv).toFixed(1)}&times; ` +
-      `the board median (${money(medEv)}); P25-P75 range ${money(r.valueP25)}-${money(r.valueP75)} — size to P25, treat the rest as upside.`;
+    return `${stance} ${crowd} Archetype: <b>${esc(r.archetype)}</b>. EV ${money(r.expectedValue)} is ` +
+      `${(r.expectedValue / medEv).toFixed(1)}&times; the board median (${money(medEv)}); ` +
+      `P25-P75 range ${money(r.valueP25)}-${money(r.valueP75)} — size to P25, treat the rest as upside.`;
   }
 
   function renderDetail(slug) {
@@ -510,20 +533,10 @@
        [`#${r.rank} of ${rows.length}`, 'Board rank by EV']]
         .map(([v, k]) => stat(v, k)).join('') + '</div>' +
 
-      `<div class="math-grid"><div class="panel"><h3>Value chain — recomputable</h3>` +
-      `<div class="math">${valueMath(r)}</div></div>` +
-      `<div class="panel"><h3>Log-odds waterfall — why ${pct(r.odds)}</h3>${oddsWaterfall(r)}</div></div>` +
-
-      `<div class="math-grid"><div class="panel"><h3>Named peer comps — actual snapshot figures</h3>${peerCompsTable(r)}</div>` +
-      `<div class="panel"><h3>Scenario ledger, costed</h3><div class="ledger-controls">` +
-      `<label>Bankroll<select id="led-bank"><option value="1000">$1k</option><option value="5000" selected>$5k</option><option value="25000">$25k</option></select></label>` +
-      `<label>Gas tier<select id="led-gas"><option value="0.5">Low</option><option value="1" selected>Base</option><option value="2">High</option></select></label></div>` +
-      `<div id="ledger-body">${scenarioLedger(r, 5000, 1)}</div></div></div>` +
-
       `<div class="detail-cols"><div>` +
-      `<div class="panel"><h3>Step ledger — capital, time, guardrails</h3>${stepLedger(r)}</div>` +
-      `<div class="panel" style="margin-top:10px"><h3>Farm plan — costed steps</h3><ol class="farm">` +
-      r.farmSteps.map(step => `<li>${esc(step)}</li>`).join('') + '</ol></div></div>' +
+      `<div class="panel"><h3>Farm plan — ${esc(r.archetype)}, costed steps</h3><ol class="farm">` +
+      r.farmSteps.map(step => `<li>${esc(step)}</li>`).join('') + '</ol></div>' +
+      `<div class="panel" style="margin-top:10px"><h3>Step ledger — capital, time, guardrails</h3>${stepLedger(r)}</div></div>` +
       `<div><div class="panel"><h3>Why this rank</h3><ul class="drivers">${drivers}</ul></div>` +
       `<div class="panel" style="margin-top:10px"><h3>Same-category peers</h3>${peerRows}</div>` +
       `<div class="panel" style="margin-top:10px"><h3>Risk &amp; honesty</h3><div class="risk-grid">` +
@@ -535,13 +548,49 @@
       `<li>Points/quest rules, eligibility (outside snapshot)</li>` +
       `<li>Token statements, vesting, lockups (outside snapshot)</li>` +
       `<li>Bridge safety, withdrawal limits</li></ul></div>` +
-      '</div></div></div></div></div>';
+      '</div></div></div></div>' +
+
+      `<div class="math-grid"><div class="panel"><h3>Value chain — recomputable</h3>` +
+      `<div class="math">${valueMath(r)}</div></div>` +
+      `<div class="panel"><h3>Log-odds waterfall — why ${pct(r.odds)}</h3>${oddsWaterfall(r)}</div></div>` +
+
+      `<div class="math-grid"><div class="panel"><h3>Named peer comps — actual snapshot figures</h3>${peerCompsTable(r)}</div>` +
+      `<div class="panel"><h3>Scenario ledger, costed</h3><div class="ledger-controls">` +
+      `<label>Bankroll<select id="led-bank"><option value="1000">$1k</option><option value="5000" selected>$5k</option><option value="25000">$25k</option></select></label>` +
+      `<label>Gas tier<select id="led-gas"><option value="0.5">Low</option><option value="1" selected>Base</option><option value="2">High</option></select></label></div>` +
+      `<div id="ledger-body">${scenarioLedger(r, 5000, 1)}</div></div></div></div>`;
 
     const relabel = () => {
       $('ledger-body').innerHTML = scenarioLedger(r, Number($('led-bank').value), Number($('led-gas').value));
     };
     $('led-bank').addEventListener('change', relabel);
     $('led-gas').addEventListener('change', relabel);
+  }
+
+  // Farm-plan view: full costed plan, step ledger, risk box, portfolio, no clipping.
+  function renderFarm(slug) {
+    const r = bySlug[slug];
+    if (!r) { state.farm = null; renderBoard(); return; }
+    $('view').innerHTML =
+      `<div class="detail"><a class="back" href="#detail=${encodeURIComponent(r.slug)}">&larr; #${r.rank} ${esc(r.name)} dossier</a>` +
+      `<div class="detail-head"><div><h2>Farm plan — #${r.rank} ${esc(r.name)}${r.watchlist ? '<span class="badge">WATCHLIST</span>' : ''}</h2>` +
+      `<div class="sub">${esc(r.archetype)} &middot; ${esc(r.category)} &middot; ${money(r.tvl)} TVL &middot; ` +
+      `${pct(r.odds)} odds &middot; first ticket ${ticket(r)} &middot; Base ledger net $5k ${money(baseNet5k(r))}</div></div>` +
+      `<div class="detail-ev"><div class="v">${money(r.expectedValue)}</div><div class="k">EV</div></div></div>` +
+      `<div class="verdict"><b>Desk verdict:</b> ${verdict(r)}</div>` +
+      `<div class="panel" style="margin-top:10px"><h3>Farm plan — ${esc(r.archetype)}, costed steps</h3><ol class="farm">` +
+      r.farmSteps.map(step => `<li>${esc(step)}</li>`).join('') + '</ol></div>' +
+      `<div class="math-grid"><div class="panel"><h3>Step ledger — capital, time, guardrails</h3>${stepLedger(r)}</div>` +
+      `<div class="panel"><h3>Risk &amp; honesty</h3><div class="risk-grid">` +
+      `<div><h4>Snapshot kill-switches</h4><ul><li>TVL -30%/7d from ${money(r.tvl)}</li>` +
+      `<li>Confirmed exploit</li><li>Drag &gt;3%/yr of ticket</li>` +
+      `<li>Team rules out token in writing</li><li>90 days no signal: rotate</li></ul></div>` +
+      `<div><h4>Live checks before deposit</h4><ul>` +
+      `<li>Audits + contract addresses (outside snapshot)</li>` +
+      `<li>Points/quest rules, eligibility (outside snapshot)</li>` +
+      `<li>Token statements, vesting, lockups (outside snapshot)</li>` +
+      `<li>Bridge safety, withdrawal limits</li></ul></div>` +
+      '</div></div></div></div>';
   }
 
   // portfolio + methodology
@@ -562,27 +611,35 @@
       `Ranked rows record no token and are not wrapped/staked/bridged/versioned products of one that trades; the ` +
       `${D.meta.watchlistCount}-protocol watchlist (TVL &ge; ${money(D.meta.floorUsd)}) is covered in full; the board ` +
       `extends below the floor because early finds are the point of a radar.</p>` +
-      `<p><strong>Value model.</strong> LAD (quantile tau 0.5) two-knot spline in log10(TVL) + chain term + shrunk category ` +
-      `adjustment on ${v.trainCount} target-matched protocols (record a token, mcap &ge; $1M, board-eligible). ` +
-      `Residual audit: worst early errors were non-comparable rows (bridges, CEX, versioned, sub-$1M caps); excluded, ` +
-      `counted as itemized scope definitions for the target-matched training set; full-universe error ` +
-      `published beside the matched one (CV &times;${v.fullCvMedianFoldError.toFixed(2)} vs ` +
-      `&times;${v.cvMedianFoldError.toFixed(2)}). Error stratified by TVL tier on the cover: small caps price ` +
-      `tightest, the $10-50M mid-tier loosest — no tier is hidden. Log(mcap/TVL) LAD ratio, blends, flatter ` +
-      `quantile and core-only training measured no gain (terms strip). ` +
-      `Implied values are order-of-magnitude ranking claims, not price targets. Whiskers: same quantile family, ` +
-      `widened OOF to ${pct(v.whiskerCoverage, 1)} held-out coverage (50% target).</p>` +
+      `<p><strong>Value model.</strong> Quantile (tau 0.47) two-knot spline in log10(TVL) + chain term capped at four ` +
+      `chains + shrunk category adjustment on ${v.trainCount} target-matched protocols (record a token, mcap &ge; $1M, ` +
+      `board-eligible). Tau 0.47 and the cap were chosen on CV and walk-forward together (strip shows both deltas; ` +
+      `uncapped, a 14-chain protocol lost half its value to footprint alone). Residual audit: worst early errors were ` +
+      `non-comparable rows (bridges, CEX, versioned, sub-$1M caps); excluded, counted as itemized scope definitions; ` +
+      `full-universe error published beside the matched one (CV &times;${v.fullCvMedianFoldError.toFixed(2)} vs ` +
+      `&times;${v.cvMedianFoldError.toFixed(2)}). Error by TVL tier, same OOF: ` +
+      v.tierErrors.map(t => `${t.tier} &times;${t.medianFold.toFixed(2)} (${pct(t.within2x)} within 2&times;, n=${t.n})`).join(' &middot; ') +
+      `. Squared-error log R&sup2; is ${v.cvLogR2.toFixed(2)} OOF and Spearman ${v.cvSpearman.toFixed(2)} — both tail- and ` +
+      `noise-dominated at n=${v.trainCount}, which is why the cover headlines median fold error and pinball skill ` +
+      `(+${pct(v.pinballSkill)} vs naive ratio quantiles) instead. Implied values are order-of-magnitude ranking ` +
+      `claims, not price targets. Whiskers: same quantile family on a shared log scale, widened OOF to ` +
+      `${pct(v.whiskerCoverage, 1)} held-out coverage (50% target).</p>` +
       `<p><strong>Odds model.</strong> L2 logistic over ${o.universeCount} protocols (wrapped/staked/bridged, exchange ` +
       `excluded), depth-1 stumps on residuals, temperature T=${o.temperature.toFixed(2)} fit OOF. Features: size, ` +
-      `log-age + square, version/slug flags, multi-scale peer rates (k=10/25/40/80, chain-Jaccard), chain SVD, ` +
+      `log-age, version/slug flags, multi-scale peer rates (k=10/25/40/80, chain-Jaccard), chain SVD, ` +
       `calendar era (listing year, points-era/legacy flags, era &times; log-age) and chain-cohort era (median ` +
       `listing year of each chain's tracked protocols, refit per fold). ` +
       `Every group/learner ablated held-out (terms strip); category rates, growth, percentiles, velocity, regime ` +
-      `flags, rank-2 SVD, era buckets dropped. Repeated stratified 5-fold CV: AUC ${o.cvAuc.toFixed(3)}, Brier ${o.cvBrier.toFixed(3)} ` +
+      `flags, rank-2 SVD, era buckets, log-age squared dropped (the last measured +0.000 once era terms are in). Repeated stratified 5-fold CV: AUC ${o.cvAuc.toFixed(3)}, Brier ${o.cvBrier.toFixed(3)} ` +
       `(${pct(o.brierSkill)} skill), calibration bias ${(o.calibrationBias * 100).toFixed(1)}pp, slope ` +
       `${o.calibrationSlope.toFixed(2)}, ECE ${pct(o.cvEce, 1)} inside the oracle band. Encodings, peer rates, ` +
       `SVD, stumps and temperature are refit inside each fold. ` +
       `Band = exact 90% finite-sample binomial band at this n; a perfect oracle still shows ECE near 4pp.</p>` +
+      `<p><strong>Farm archetypes.</strong> Four strategies chosen from each row's own figures: Core farm; ` +
+      `Small-wallet early (TVL under $100M, odds 55%+, scale on evidence); Eligibility only (whale-crowded, where ` +
+      `pro-rata share is unwinnable and break-even allocation is printed in the plan); Watch only (odds under 25%, ` +
+      `probe ticket with a written upgrade trigger). Desk verdicts are hard-wired to the costed ledger: a negative ` +
+      `Base net at $5k never reads as farm-now.</p>` +
       `<p><strong>Right-censoring.</strong> Label is "records a token in this snapshot": a young protocol launching next ` +
       `year counts negative today. Odds are a peer rate used as 12-month proxy — understating young growers, overstating ` +
       `old non-launchers. Urgency and kill-switches allow for that.</p>` +
@@ -594,10 +651,14 @@
   // boot
   function render() {
     parseHash();
-    ['coverage', 'picks', 'evidence', 'terms', 'portfolio', 'method'].forEach(id => {
-      $(id).style.display = state.detail ? 'none' : '';
+    const focused = !!(state.detail || state.farm);
+    ['coverage', 'picks', 'evidence', 'terms'].forEach(id => {
+      $(id).style.display = focused || state.slice ? 'none' : '';
     });
-    if (state.detail) renderDetail(state.detail);
+    $('portfolio').style.display = state.detail ? 'none' : '';
+    $('method').style.display = focused || state.slice ? 'none' : '';
+    if (state.farm) renderFarm(state.farm);
+    else if (state.detail) renderDetail(state.detail);
     else renderBoard();
   }
   [renderMeta, renderCoverage, renderEvidence, renderTerms, renderPicks, renderPortfolio, renderMethod, render]

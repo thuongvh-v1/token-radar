@@ -5,9 +5,10 @@
 //
 // Two fitted models, both validated out of sample before their numbers are published:
 //
-//   VALUE  log10(market cap if launched) is fit as an LAD (quantile tau 0.5) two-knot
-//          spline in log10(TVL) plus a chain term and a shrunk category peer adjustment;
-//          P25/P75 are the same quantile family, so the whiskers and the P50 cohere.
+//   VALUE  log10(market cap if launched) is fit as a quantile (tau 0.47, the fold-error
+//          optimum under the CV protocol below) two-knot spline in log10(TVL) plus a
+//          chain term capped at four chains and a shrunk category peer adjustment;
+//          P25/P75 are the same quantile family, so the whiskers and the centre cohere.
 //          Training rows are target-matched to the ranked candidates: protocols that record
 //          a token with a market cap of at least $1M and pass the same eligibility rule as
 //          the board (not wrapped/staked/bridged products, not versioned deployments, not
@@ -17,8 +18,8 @@
 //          P25/P75 whiskers come from quantile regressions at tau 0.25/0.75, widened by an
 //          out-of-fold conformal factor so stated coverage matches measured coverage.
 //
-//   ODDS   P(records a token | features) is an L2 logistic regression over size, log-age
-//          (linear + squared), chain footprint, a version-marker flag, slug type flags,
+//   ODDS   P(records a token | features) is an L2 logistic regression over size, log-age,
+//          chain footprint, a version-marker flag, slug type flags,
 //          multi-scale peer token rates (k = 10/25/40/80, plus a chain-Jaccard variant),
 //          chain-matrix SVD components, a calendar-era term (listing year, points-era and
 //          legacy flags, era x log-age) and chain-cohort era features (the median listing
@@ -395,7 +396,7 @@ export interface ValueTermTest {
 }
 
 export interface ValueModel {
-  /** Spline coefficients for [1, lt, max(0,lt+1), max(0,lt-0.3), log10(1+chains)], lt = log10(TVL)-8. */
+  /** Spline coefficients for [1, lt, max(0,lt+1), max(0,lt-0.3), log10(1+min(chains,4))], lt = log10(TVL)-8. */
   beta: number[];
   betaP25: number[];
   betaP75: number[];
@@ -414,6 +415,12 @@ export interface ValueModel {
   cvMedianFoldError: number;
   cvWithin2x: number;
   cvLogR2: number;
+  /** Mean per-seed out-of-fold Spearman rank correlation (value ordering quality). */
+  cvSpearman: number;
+  /** Mean per-seed share of the true top quartile captured by the predicted top quartile. */
+  cvTopQuartilePrecision: number;
+  /** Pinball skill of the P25/P50/P75 family vs naive TVL-ratio quantiles, out of fold. */
+  pinballSkill: number;
   naiveCvMedianFoldError: number;
   walkForwardMedianFoldError: number;
   walkForwardTrain: number;
@@ -437,7 +444,10 @@ const VALUE_PENALTIES = [0, 0.01, 0.5, 0.5, 0.5];
 
 function valueFeatures(p: Protocol): number[] {
   const lt = Math.log10(Math.max(p.tvl_usd, 1)) - 8;
-  return [1, lt, Math.max(0, lt + 1), Math.max(0, lt - 0.3), Math.log10(1 + p.chains.length)];
+  // Chain footprint capped at four: uncapped, a 14-chain protocol took a -0.33 log10
+  // penalty (value halved for footprint alone) and walk-forward error suffered; the cap
+  // measured better on both CV and walk-forward (terms strip shows the uncapped delta).
+  return [1, lt, Math.max(0, lt + 1), Math.max(0, lt - 0.3), Math.log10(1 + Math.min(p.chains.length, 4))];
 }
 
 interface ValueFit {
@@ -468,6 +478,35 @@ function fitValue(train: Protocol[], tau: number | null): ValueFit {
 function predictLogValue(fit: ValueFit, p: Protocol): number {
   const peer = fit.categoryResidual[p.category ?? '(none)'] ?? 0;
   return dot(valueFeatures(p), fit.beta) + VALUE_PEER_WEIGHT * peer;
+}
+
+/**
+ * The shipped pipeline with a swapped feature map, for term tests: every variant gets
+ * the same quantile fit and the same shrunk category adjustment, so a delta on the
+ * cover strip is the term's own contribution, never a pipeline difference.
+ */
+function fitValueFeats(
+  train: Protocol[],
+  tau: number,
+  feats: (p: Protocol) => number[],
+  penalties: number[],
+): (p: Protocol) => number {
+  const x = train.map(feats);
+  const y = train.map((p) => Math.log10(p.mcap_usd as number));
+  const beta = quantileFit(x, y, tau, penalties);
+  const residuals = new Map<string, number[]>();
+  train.forEach((p, i) => {
+    const key = p.category ?? '(none)';
+    const list = residuals.get(key) ?? [];
+    list.push((y[i] as number) - dot(x[i] as number[], beta));
+    residuals.set(key, list);
+  });
+  const categoryResidual: Record<string, number> = {};
+  for (const key of [...residuals.keys()].sort()) {
+    const list = residuals.get(key) as number[];
+    categoryResidual[key] = (median(list) * list.length) / (list.length + VALUE_PEER_SHRINK);
+  }
+  return (p) => dot(feats(p), beta) + VALUE_PEER_WEIGHT * (categoryResidual[p.category ?? '(none)'] ?? 0);
 }
 
 /**
@@ -503,33 +542,65 @@ interface ValueEval {
   cvMedianFold: number;
   cvWithin2x: number;
   cvLogR2: number;
+  cvSpearman: number;
+  cvTopQuartilePrecision: number;
   wfMedianFold: number;
   wfTrain: number;
   wfTest: number;
   wfWithin2x: number;
 }
 
+function rankOf(values: number[]): number[] {
+  const order = values.map((v, i) => [v, i] as [number, number]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const ranks = new Array(values.length).fill(0) as number[];
+  order.forEach(([, i], k) => (ranks[i] = k));
+  return ranks;
+}
+
+function pearson(a: number[], b: number[]): number {
+  const n = a.length;
+  const ma = a.reduce((s, x) => s + x, 0) / n;
+  const mb = b.reduce((s, x) => s + x, 0) / n;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < n; i++) {
+    num += ((a[i] as number) - ma) * ((b[i] as number) - mb);
+    da += ((a[i] as number) - ma) ** 2;
+    db += ((b[i] as number) - mb) ** 2;
+  }
+  return da === 0 || db === 0 ? 0 : num / Math.sqrt(da * db);
+}
+
 /** Repeated 5-fold CV (4 deterministic stratified seeds) + walk-forward by listing date. */
 function evaluateValue(rows: Protocol[], fitFn: (train: Protocol[]) => (p: Protocol) => number): ValueEval {
   const y = rows.map((p) => Math.log10(p.mcap_usd as number));
   const yMean = y.reduce((a, b) => a + b, 0) / y.length;
+  const ssTot = y.reduce((s, v) => s + (v - yMean) ** 2, 0);
   const absErr: number[] = [];
   let ssRes = 0;
-  let ssTot = 0;
+  const spearmans: number[] = [];
+  const topQuartiles: number[] = [];
   for (const seed of [0, 7919, 15838, 23757]) {
     const folds = stratifiedFolds(rows, rows.map(() => 1), 5, seed);
     // stratifiedFolds with one class deals by hash order; that is the deterministic split.
+    const oof = new Array(rows.length).fill(0) as number[];
     for (let fold = 0; fold < 5; fold++) {
       const train = rows.filter((_, i) => folds[i] !== fold);
       const predict = fitFn(train);
       rows.forEach((p, i) => {
         if (folds[i] !== fold) return;
-        const err = predict(p) - (y[i] as number);
+        oof[i] = predict(p);
+        const err = (oof[i] as number) - (y[i] as number);
         absErr.push(Math.abs(err));
         ssRes += err * err;
-        ssTot += ((y[i] as number) - yMean) ** 2;
       });
     }
+    spearmans.push(pearson(rankOf(oof), rankOf(y)));
+    const k = Math.ceil(rows.length / 4);
+    const topPred = new Set(oof.map((v, i) => [v, i] as [number, number]).sort((a, b) => b[0] - a[0]).slice(0, k).map(([, i]) => i));
+    const topTrue = new Set(y.map((v, i) => [v, i] as [number, number]).sort((a, b) => b[0] - a[0]).slice(0, k).map(([, i]) => i));
+    topQuartiles.push([...topPred].filter((i) => topTrue.has(i)).length / k);
   }
   const wfTrain = rows.filter((p) => p.listed_at !== null && p.listed_at <= '2024-12-31');
   const wfTest = rows.filter((p) => p.listed_at !== null && p.listed_at > '2024-12-31');
@@ -538,7 +609,10 @@ function evaluateValue(rows: Protocol[], fitFn: (train: Protocol[]) => (p: Proto
   return {
     cvMedianFold: 10 ** median(absErr),
     cvWithin2x: absErr.filter((e) => e <= Math.log10(2)).length / absErr.length,
+    // ssRes pools four seeds; ssTot is one seed's total, hence the factor of four.
     cvLogR2: 1 - ssRes / (4 * ssTot),
+    cvSpearman: spearmans.reduce((a, b) => a + b, 0) / spearmans.length,
+    cvTopQuartilePrecision: topQuartiles.reduce((a, b) => a + b, 0) / topQuartiles.length,
     wfMedianFold: 10 ** median(wfErr),
     wfTrain: wfTrain.length,
     wfTest: wfTest.length,
@@ -561,10 +635,13 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
   });
   const matched = inBand.filter((p) => valueEligible(p) && (p.mcap_usd as number) >= 1e6);
 
-  // Shipped P50: LAD (quantile tau 0.5) spline — measured CV x2.32 vs Huber x2.39 under
-  // this protocol, same family as the P25/P75 whisker fits. Huber is a term test below.
+  // Shipped centre: quantile tau 0.47 spline with the chain term capped at four chains.
+  // Measured under this protocol (and confirmed on four fresh fold seeds): CV x2.19,
+  // walk-forward x1.92, vs tau 0.5 uncapped at CV x2.32 / WF x2.16. Tau 0.47 sits a
+  // shade below the median because fold error, not squared error, is the ranking loss;
+  // the strip shows both neighbouring taus so the choice is auditable.
   const mainFit = (train: Protocol[]) => {
-    const fit = fitValue(train, 0.5);
+    const fit = fitValue(train, 0.47);
     return (p: Protocol) => predictLogValue(fit, p);
   };
   const matchedEval = evaluateValue(matched, mainFit);
@@ -574,64 +651,67 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     return (p: Protocol) => Math.log10(p.tvl_usd) + med;
   });
 
-  // Term tests: exact delta-CV for candidate terms, same repeated-CV protocol.
-  const termVariants: Array<{ term: string; kept: boolean; fit: (t: Protocol[]) => (p: Protocol) => number }> = [
+  // Term tests: exact delta-CV and delta-WF for candidate terms, same repeated-CV
+  // protocol and same fit pipeline as the shipped model (fitValueFeats / fitValue).
+  const splineBase = (p: Protocol) => valueFeatures(p).slice(0, 4);
+  // Kept entries carry invert: their fit is the model WITHOUT the term, and the delta
+  // is flipped so a positive number is what keeping the term earns.
+  const termVariants: Array<{
+    term: string; kept: boolean; invert?: boolean; fit: (t: Protocol[]) => (p: Protocol) => number;
+  }> = [
     {
-      term: 'plain size curve (no spline knots)',
+      term: 'chain term capped at 4',
+      kept: true,
+      invert: true,
+      fit: (train) =>
+        fitValueFeats(train, 0.47, (p) => [...splineBase(p), Math.log10(1 + p.chains.length)], VALUE_PENALTIES),
+    },
+    {
+      term: 'spline knots',
+      kept: true,
+      invert: true,
+      fit: (train) =>
+        fitValueFeats(
+          train, 0.47,
+          (p) => [1, Math.log10(p.tvl_usd) - 8, Math.log10(1 + Math.min(p.chains.length, 4))],
+          [0, 0.01, 0.5],
+        ),
+    },
+    {
+      term: 'no chain term',
       kept: false,
-      fit: (train) => {
-        const x = train.map((p) => [1, Math.log10(p.tvl_usd) - 8, Math.log10(1 + p.chains.length)]);
-        const y = train.map((p) => Math.log10(p.mcap_usd as number));
-        const beta = huberFit(x, y, [0, 0.01, 0.5]);
-        return (p) => dot([1, Math.log10(p.tvl_usd) - 8, Math.log10(1 + p.chains.length)], beta);
-      },
+      fit: (train) => fitValueFeats(train, 0.47, splineBase, VALUE_PENALTIES.slice(0, 4)),
     },
     {
       term: 'age term',
       kept: false,
-      fit: (train) => {
-        const feats = (p: Protocol) => [...valueFeatures(p), Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25)];
-        const beta = huberFit(train.map(feats), train.map((p) => Math.log10(p.mcap_usd as number)), [...VALUE_PENALTIES, 0.5]);
-        return (p) => dot(feats(p), beta);
-      },
+      fit: (train) =>
+        fitValueFeats(
+          train, 0.47,
+          (p) => [...valueFeatures(p), Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25)],
+          [...VALUE_PENALTIES, 0.5],
+        ),
     },
     {
       term: '7-day growth term',
       kept: false,
-      fit: (train) => {
-        const feats = (p: Protocol) => [...valueFeatures(p), Math.asinh((p.change_7d ?? 0) / 10)];
-        const beta = huberFit(train.map(feats), train.map((p) => Math.log10(p.mcap_usd as number)), [...VALUE_PENALTIES, 0.5]);
-        return (p) => dot(feats(p), beta);
-      },
+      fit: (train) =>
+        fitValueFeats(
+          train, 0.47,
+          (p) => [...valueFeatures(p), Math.asinh((p.change_7d ?? 0) / 10)],
+          [...VALUE_PENALTIES, 0.5],
+        ),
     },
     {
-      term: 'log(mcap/TVL) LAD ratio model alone',
+      term: 'quantile tau 0.50 (median)',
       kept: false,
       fit: (train) => {
-        const fit = fitValueRatio(train);
-        return (p) => predictLogRatioValue(fit, p);
+        const fit = fitValue(train, 0.5);
+        return (p) => predictLogValue(fit, p);
       },
     },
     {
-      term: '50/50 log blend with ratio model',
-      kept: false,
-      fit: (train) => {
-        const main = fitValue(train, 0.5);
-        const ratio = fitValueRatio(train);
-        return (p) => 0.5 * predictLogValue(main, p) + 0.5 * predictLogRatioValue(ratio, p);
-      },
-    },
-    {
-      term: '25% ratio blend',
-      kept: false,
-      fit: (train) => {
-        const main = fitValue(train, 0.5);
-        const ratio = fitValueRatio(train);
-        return (p) => 0.75 * predictLogValue(main, p) + 0.25 * predictLogRatioValue(ratio, p);
-      },
-    },
-    {
-      term: 'quantile tau 0.45 (flatter slope)',
+      term: 'quantile tau 0.45',
       kept: false,
       fit: (train) => {
         const fit = fitValue(train, 0.45);
@@ -639,24 +719,28 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
       },
     },
     {
-      term: 'TVL >= $10M core-only training',
-      kept: false,
-      fit: (train) => {
-        const fit = fitValue(train.filter((p) => p.tvl_usd >= 1e7), 0.5);
-        return (p) => predictLogValue(fit, p);
-      },
-    },
-    {
-      term: 'Huber spline alone (v2 P50)',
+      term: 'Huber spline',
       kept: false,
       fit: (train) => {
         const fit = fitValue(train, null);
         return (p) => predictLogValue(fit, p);
       },
     },
+    {
+      term: 'log(mcap/TVL) ratio model',
+      kept: false,
+      fit: (train) => {
+        const fit = fitValueRatio(train);
+        return (p) => predictLogRatioValue(fit, p);
+      },
+    },
   ];
   const termTests: ValueTermTest[] = termVariants.map((v) => {
     const evald = evaluateValue(matched, v.fit);
+    // One convention both ways: delta = alternative error minus shipped error.
+    // Kept terms are fit without the term, so positive delta is what keeping earns;
+    // dropped variants with negative delta beat shipped on that protocol (the strip
+    // shows CV and WF together, so a CV-only win cannot hide a WF loss).
     return {
       term: v.term,
       kept: v.kept,
@@ -721,7 +805,34 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     };
   });
 
-  const fit = fitValue(matched, 0.5);
+  // Pinball skill of the quantile family vs naive TVL-ratio quantiles, out of fold
+  // over the same four seeds: are the whiskers a scored forecast or decoration?
+  let pinballSkill = 0;
+  {
+    const pinball = (tau: number, yv: number, q: number) => (yv >= q ? tau * (yv - q) : (1 - tau) * (q - yv));
+    let modelLoss = 0;
+    let naiveLoss = 0;
+    for (const seed of [0, 7919, 15838, 23757]) {
+      const folds = stratifiedFolds(matched, matched.map(() => 1), 5, seed);
+      for (let fold = 0; fold < 5; fold++) {
+        const train = matched.filter((_, i) => folds[i] !== fold);
+        const fits = [0.25, 0.47, 0.75].map((tau) => fitValue(train, tau));
+        const ratios = train.map((p) => Math.log10(p.mcap_usd as number) - Math.log10(p.tvl_usd));
+        const naiveQ = [0.25, 0.47, 0.75].map((tau) => quantile(ratios, tau));
+        matched.forEach((p, i) => {
+          if (folds[i] !== fold) return;
+          const yv = Math.log10(p.mcap_usd as number);
+          [0.25, 0.47, 0.75].forEach((tau, j) => {
+            modelLoss += pinball(tau, yv, predictLogValue(fits[j] as ValueFit, p));
+            naiveLoss += pinball(tau, yv, Math.log10(p.tvl_usd) + (naiveQ[j] as number));
+          });
+        });
+      }
+    }
+    pinballSkill = naiveLoss === 0 ? 0 : 1 - modelLoss / naiveLoss;
+  }
+
+  const fit = fitValue(matched, 0.47);
   const fitP25 = fitValue(matched, 0.25);
   const fitP75 = fitValue(matched, 0.75);
   return {
@@ -742,6 +853,9 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     cvMedianFoldError: matchedEval.cvMedianFold,
     cvWithin2x: matchedEval.cvWithin2x,
     cvLogR2: matchedEval.cvLogR2,
+    cvSpearman: round4(matchedEval.cvSpearman),
+    cvTopQuartilePrecision: round4(matchedEval.cvTopQuartilePrecision),
+    pinballSkill: round4(pinballSkill),
     naiveCvMedianFoldError: naiveEval.cvMedianFold,
     walkForwardMedianFoldError: matchedEval.wfMedianFold,
     walkForwardTrain: matchedEval.wfTrain,
@@ -762,7 +876,7 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
           ] as [number, number, number],
       )
       .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
-    curveChainTerm: round4(median(matched.map((p) => Math.log10(1 + p.chains.length)))),
+    curveChainTerm: round4(median(matched.map((p) => Math.log10(1 + Math.min(p.chains.length, 4))))),
   };
 }
 
@@ -1049,8 +1163,10 @@ const ODDS_GROUPS = [
   'era', 'eraNum', 'chainEra',
 ] as const;
 type OddsGroup = (typeof ODDS_GROUPS)[number];
+// ageQuad pruned in v6: with the era terms in, its drop-one delta measured +0.000 AUC
+// (collinear with era x log-age); removing it costs 0.0002 AUC and improves ECE.
 const SHIPPED_GROUPS: OddsGroup[] = [
-  'base', 'peer', 'version', 'svd', 'ageQuad', 'slugFlags', 'eraNum', 'chainEra',
+  'base', 'peer', 'version', 'svd', 'slugFlags', 'eraNum', 'chainEra',
 ];
 
 /** Ethereum L2s named in the snapshot, for the ecosystem-regime flags. */
@@ -1281,10 +1397,26 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
   };
   const termTests: OddsTermTest[] = [];
   for (const group of SHIPPED_GROUPS) {
-    if (group === 'base') continue;
+    if (group === 'base' || group === 'eraNum' || group === 'chainEra') continue;
     const dropped = evaluateOdds(universe, asOfMs, SHIPPED_GROUPS.filter((g) => g !== group), ablationSeeds, 'blend');
     termTests.push({
       term: groupLabels[group],
+      kept: true,
+      deltaAuc: round4(baseAblation.auc - dropped.auc),
+      deltaBrier: round4(dropped.brier - baseAblation.brier),
+    });
+  }
+  {
+    // Calendar era and chain-cohort era are one regime story; ablated together, since
+    // either alone is collinear with the other and reads as a false +0.000.
+    const dropped = evaluateOdds(
+      universe, asOfMs,
+      SHIPPED_GROUPS.filter((g) => g !== 'eraNum' && g !== 'chainEra'),
+      ablationSeeds,
+      'blend',
+    );
+    termTests.push({
+      term: 'calendar + chain-cohort era',
       kept: true,
       deltaAuc: round4(baseAblation.auc - dropped.auc),
       deltaBrier: round4(dropped.brier - baseAblation.brier),
@@ -1518,9 +1650,34 @@ export interface RankedProtocol {
   expectedValue: number;
 }
 
+export type FarmArchetype = 'Core farm' | 'Small-wallet early' | 'Eligibility only' | 'Watch only';
+
+/**
+ * Four genuinely different strategies, chosen from the protocol's own figures — not
+ * one cadence with rotated phrasing. Whale-crowded rows cannot win pro-rata share, so
+ * they farm eligibility and duration; low-odds rows get a probe and an upgrade trigger;
+ * small high-odds rows scale on evidence before the crowd; the rest farm core.
+ */
+export function archetypeOf(r: RankedProtocol): FarmArchetype {
+  if (r.odds < 0.25) return 'Watch only';
+  if (viabilityTag(r.protocol.tvl_usd) === 'Whale-crowded') return 'Eligibility only';
+  if (r.protocol.tvl_usd < 1e8 && r.odds >= 0.55) return 'Small-wallet early';
+  return 'Core farm';
+}
+
+/** Round-trip gas assumption in USD, mirroring the dashboard ledger. */
+export function gasUsd(chain: string): number {
+  if (chain === 'Ethereum') return 60;
+  if (chain === 'Bitcoin') return 35;
+  if (chain === 'Solana') return 4;
+  const l2 = ['Arbitrum', 'Base', 'Optimism', 'Polygon', 'Linea', 'Scroll', 'zkSync Era', 'Blast', 'Mantle', 'Unichain', 'Ink', 'X Layer'];
+  return l2.includes(chain) ? 10 : 14;
+}
+
 function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
   const p = r.protocol;
   const book = playbookFor(p.category);
+  const archetype = archetypeOf(r);
   const pick = <T,>(variants: T[], salt: number): T => variants[(hashOf(p.slug, salt) % variants.length) as number] as T;
   const chain1 = p.chains[0] ?? 'Ethereum';
   const chainList = p.chains.slice(0, 3).join(', ') || chain1;
@@ -1537,27 +1694,23 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
     growth === null ? '7-day TVL change is unreported' : `TVL moved ${growth >= 0 ? '+' : ''}${growth.toFixed(1)}% in 7 days`;
   const hot = (growth ?? 0) >= 10;
   const young = age !== null && age < 0.5;
-  const urgency =
-    r.odds >= 0.55
-      ? `odds near ${oddsPct}% argue for starting this week, not next quarter`
-      : r.odds >= 0.4
-        ? `odds near ${oddsPct}% argue for starting within two weeks`
-        : r.odds >= 0.25
-          ? `odds near ${oddsPct}% argue for a small test position now and scaling on evidence`
-          : `odds near ${oddsPct}% argue for a minimal position and monthly reviews until the picture changes`;
   const reviewCadence = r.odds >= 0.4 ? 'every two weeks' : 'monthly';
-  const viability = viabilityTag(p.tvl_usd);
-  // Dilution math: ticket share of TVL, and a labelled 5%-of-supply scenario at P25/P50.
   const sharePpm = (ticket / p.tvl_usd) * 1e6;
   const shareStr = sharePpm >= 100 ? `${(sharePpm / 10000).toFixed(2)}%` : `${sharePpm.toFixed(1)} ppm`;
   const scenarioP50 = 0.05 * r.valueIfLaunched * (ticket / p.tvl_usd);
   const scenarioP25 = 0.05 * r.valueP25 * (ticket / p.tvl_usd);
-  const perThousand = (scenarioP50 / ticket) * 1000;
+  // Break-even allocation: the supply share at which a pro-rata launch exactly covers
+  // round-trip gas plus 1% fee/funding drag on the ticket, at P50 value.
+  const drag = gasUsd(chain1) + ticket * 0.01;
+  const breakEvenPct = (drag / (r.valueIfLaunched * (ticket / p.tvl_usd))) * 100;
+  const breakEvenStr = breakEvenPct >= 100 ? 'over 100%' : `${breakEvenPct.toFixed(1)}%`;
+  const drawdownLevel = money(p.tvl_usd * 0.7);
+  const timeStopDays = r.odds >= 0.55 ? 120 : r.odds >= 0.4 ? 90 : 60;
 
   const setup = pick(
     [
-      `Open one clean wallet for ${p.name} on ${chain1}, fund ${gasBudget(chain1)}, and size the first ticket at ${ticketStr} — the minimum that keeps round-trip gas under ~2% here. ${viability} at ${money(p.tvl_usd)} TVL. One wallet, real usage, never sybil duplicates. Time: 30-45 minutes.`,
-      `Prepare a dedicated ${chain1} wallet for ${p.name} (${gasBudget(chain1)}), bridge in over the canonical route, and verify contracts against DefiLlama's listing before signing. First ticket ${ticketStr}; ${viability.toLowerCase()} tier, so that size still registers. Time: 30-60 minutes.`,
+      `Open one clean wallet for ${p.name} on ${chain1}, fund ${gasBudget(chain1)}, and size the first ticket at ${ticketStr} — the minimum that keeps round-trip gas under ~2% here. One wallet, real usage, never sybil duplicates. Time: 30-45 minutes.`,
+      `Prepare a dedicated ${chain1} wallet for ${p.name} (${gasBudget(chain1)}), bridge in over the canonical route, and verify contracts against DefiLlama's listing before signing. First ticket ${ticketStr}. Time: 30-60 minutes.`,
       `Create a fresh ${chain1} wallet earmarked for ${p.name} and fund ${gasBudget(chain1)} plus a ${ticketStr} ticket. Airdrop filters punish duplicates, so this wallet does real activity only. Time: about 30 minutes.`,
     ],
     11,
@@ -1576,9 +1729,8 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
 
   const dilution = pick(
     [
-      `Dilution math for ${p.name}: ${ticketStr} is ${shareStr} of ${money(p.tvl_usd)} TVL. If a launch allocated 5% of supply pro-rata to TVL share (a scenario, not a promised campaign), that ticket maps to ~${moneyExact(scenarioP25)} at P25 value (${money(r.valueP25)}) and ~${moneyExact(scenarioP50)} at P50 (${money(r.valueIfLaunched)}), before odds. Size up only if that P25 figure still clears your gas and time.`,
-      `Check the ticket against dilution: ${ticketStr} buys ${shareStr} of ${p.name}'s ${money(p.tvl_usd)} TVL. Under a labelled 5%-of-supply pro-rata scenario that is ~${moneyExact(scenarioP50)} at P50 value, ~${moneyExact(scenarioP25)} at P25 — about ${moneyExact(perThousand)} per $1,000 at P50, before multiplying by ${oddsPct}% odds. If P25 does not clear costs, halve the ticket or skip.`,
-      `Run the numbers before adding: at ${shareStr} of TVL, a hypothetical 5% pro-rata allocation pays ~${moneyExact(scenarioP25)}-${moneyExact(scenarioP50)} on ${ticketStr} across the P25-P50 value range (${money(r.valueP25)}-${money(r.valueIfLaunched)}). Expected value after ${oddsPct}% odds is what ranks this on the board; treat anything above P25 as upside, not plan.`,
+      `Dilution math for ${p.name}: ${ticketStr} is ${shareStr} of ${money(p.tvl_usd)} TVL. If a launch allocated 5% of supply pro-rata to TVL share (a scenario, not a promised campaign), that ticket maps to ~${moneyExact(scenarioP25)} at P25 value (${money(r.valueP25)}) and ~${moneyExact(scenarioP50)} at P50 (${money(r.valueIfLaunched)}), before odds. Break-even allocation at P50 is ${breakEvenStr} of supply.`,
+      `Check the ticket against dilution: ${ticketStr} buys ${shareStr} of ${p.name}'s ${money(p.tvl_usd)} TVL. Under a labelled 5%-of-supply pro-rata scenario that is ~${moneyExact(scenarioP50)} at P50 value, ~${moneyExact(scenarioP25)} at P25, before multiplying by ${oddsPct}% odds. The allocation that merely covers drag at P50 is ${breakEvenStr}; below that, duration is the return.`,
     ],
     17,
   );
@@ -1596,9 +1748,8 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
 
   const presence = pick(
     [
-      `Follow ${p.name}'s official channels and complete any quests, testnet tasks or points program it runs; ${agePhrase}, and ${urgency}. ${young ? 'Under 6 months tracked: contract risk is at its highest, so keep the ticket at the minimum until it seasons.' : 'Verify every announcement against official channels before acting.'} Cost: 30 minutes a week.`,
+      `Follow ${p.name}'s official channels and complete any quests, testnet tasks or points program it runs; ${agePhrase}. ${young ? 'Under 6 months tracked: contract risk is at its highest, so keep the ticket at the minimum until it seasons.' : 'Verify every announcement against official channels before acting.'} Cost: 30 minutes a week.`,
       `Join ${p.name}'s Discord and governance forum, read the roadmap for token language, and finish official quests as they appear; ${agePhrase}. Never invent a points multiplier in your head — if no program is published, assume none. Cost: 30 minutes a week, no capital.`,
-      `Track ${p.name} announcements weekly and join its points or ambassador program if one opens; ${urgency}, so presence now is cheap optionality. ${young ? 'Young protocol: cap exposure and re-check audits monthly.' : ''} Cost: 20-30 minutes a week.`,
       `Keep a dated log of ${p.name} milestones (audits, integrations, governance votes) and finish official quests as they appear; ${agePhrase}. Presence that predates any announcement is the cheapest signal to own. Cost: 20 minutes a week.`,
     ],
     23,
@@ -1606,9 +1757,8 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
 
   const killSwitch = pick(
     [
-      `Kill-switch for ${p.name}: exit within 48 hours if TVL falls 30% in 7 days from ${money(p.tvl_usd)}, if a contract exploit is confirmed, if annualised drag (fees, funding, gas) exceeds 3% of the ticket, or if the team rules out a token in writing. ${momentum} today. Review ${reviewCadence}; cost is one transaction.`,
-      `Pre-commit the exit: halve on a 20% 7-day TVL drop, exit fully on 30%, a confirmed exploit, or a written no-token statement. Time-stop: if 90 days pass with no token signal and odds still near ${oddsPct}%, rotate the capital to a higher-ranked candidate. Check ${reviewCadence}, 10 minutes.`,
-      `Set alerts on ${p.name} TVL (${money(p.tvl_usd)} today; ${momentum}). A 30% weekly TVL drop, an exploit, drag above 3% annualised, or a written no-token statement ends the farm immediately; otherwise let duration compound. Review ${reviewCadence}.`,
+      `Kill-switch for ${p.name}: exit within 48 hours if TVL falls below ${drawdownLevel} (30% under today's ${money(p.tvl_usd)}), if a contract exploit is confirmed, if annualised drag exceeds 3% of the ticket, or if the team rules out a token in writing. ${momentum} today. Review ${reviewCadence}; cost is one transaction.`,
+      `Pre-commit the exit on ${p.name}: halve if TVL drops 20% in 7 days, exit fully below ${drawdownLevel}, on a confirmed exploit, or on a written no-token statement. Time-stop: ${timeStopDays} days with no token signal and odds still near ${oddsPct}% rotates the capital upward. Check ${reviewCadence}, 10 minutes.`,
     ],
     37,
   );
@@ -1617,46 +1767,44 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
     [
       `Stay snapshot-ready on ${p.name}: keep the position in the same wallet, avoid last-minute churn, and keep records of deposits and activity. P50 value near ${money(r.valueIfLaunched)} (P25-P75 ${money(r.valueP25)}-${money(r.valueP75)}) at ${oddsPct}% odds means patience is the position. Revisit the thesis ${reviewCadence}.`,
       `Hold the ${p.name} position in one wallet through announcement season and keep deposit records; at roughly ${money(r.valueIfLaunched)} P50 implied value and ${oddsPct}% odds, leaving early costs more than the gas saved. Revisit ${reviewCadence}.`,
-      `Do nothing clever near rumoured ${p.name} snapshot windows: same wallet, position intact, records kept. Expected value ${money(r.expectedValue)} already prices the ${oddsPct}% odds; being present beats being clever. Review ${reviewCadence}.`,
     ],
     41,
   );
 
-  // Tier step: structure varies by viability tier, so plans do not share one cadence.
-  // Whale-crowded plans win on fee/volume efficiency; small-wallet plans win on scaling
-  // into evidence before the crowd arrives. Balanced plans keep the seven-step shape.
-  const tierStep =
-    viability === 'Whale-crowded'
-      ? pick(
-          [
-            `Whale-crowded play for ${p.name}: at ${money(p.tvl_usd)} TVL your ${ticketStr} will not move share, so compete on fee and volume efficiency instead — cheapest venue, maker side where possible, and breadth across ${chainList}. Revisit size only if odds rise above ${oddsPct}% on fresh evidence. Time: 20 minutes to set limits.`,
-            `Size honestly on ${p.name}: ${shareStr} of TVL means this is a duration-and-breadth farm, not a share farm. Cap total drag at 1% of ${ticketStr} per quarter, spread activity over ${chainList}, and let the ${oddsPct}% odds do the work. Time: 15 minutes to set the budget.`,
-          ],
-          53,
-        )
-      : viability === 'Small-wallet efficient'
-        ? pick(
-            [
-              `Scale on evidence at ${p.name}: start at ${ticketStr}, and pre-commit to doubling only if TVL holds above ${money(p.tvl_usd * 0.8)} for four straight weeks or odds-relevant news lands. At ${shareStr} of TVL, early duration is worth more than late size. Time: 10 minutes to write the rule down.`,
-              `Use the small-wallet window at ${p.name} while ${money(p.tvl_usd)} TVL keeps dilution low: add a second ${ticketStr} tranche after 30 days of clean operation, never before. If TVL doubles first, the same money buys half the share — that is the cost of waiting. Time: 10 minutes.`,
-            ],
-            59,
-          )
-        : null;
-
-  const coreNote = pick(
-    [
-      ` Log the entry date and ${ticketStr} size; duration evidence starts today.`,
-      ` Screenshot the position and note the ${chain1} block time for your records.`,
-      ` Keep this position separate from trading capital so the farm clock is never reset by a sale.`,
-    ],
-    61,
-  );
-
-  const steps = [setup, core[book] + coreNote, dilution];
-  if (tierStep !== null) steps.push(tierStep);
-  steps.push(cadence[book], presence, killSwitch, readiness);
-  return steps;
+  if (archetype === 'Eligibility only') {
+    // Whale-crowded: pro-rata share is unwinnable at small size; buy eligibility,
+    // duration and breadth at minimum drag, and say so in the first step.
+    return [
+      `Skip pro-rata TVL farming on ${p.name}: at ${money(p.tvl_usd)} TVL a ${ticketStr} ticket is ${shareStr} of the pool and break-even needs a ${breakEvenStr} supply allocation at P50 value. Farm eligibility and duration instead — minimum ticket, maximum signal per dollar of drag.`,
+      setup,
+      core[book],
+      `Compete on breadth, not size: spread activity over ${chainList}, cheapest venue first, maker side where possible, and cap total drag at 1% of ${ticketStr} per quarter. ${momentum}. Revisit size only if odds rise above ${oddsPct}% on fresh evidence or a published points program prices duration. Time: 20 minutes to set limits.`,
+      presence,
+      killSwitch,
+    ];
+  }
+  if (archetype === 'Small-wallet early') {
+    return [
+      `Use the small-wallet window at ${p.name} while ${money(p.tvl_usd)} TVL keeps dilution low: ${ticketStr} buys ${shareStr} today, and ${oddsPct}% odds with ${momentum.toLowerCase()} means early duration is worth more than late size. If TVL doubles first, the same money buys half the share.`,
+      setup,
+      core[book],
+      dilution,
+      `Scale on evidence: pre-commit to a second ${ticketStr} tranche after 30 days of clean operation if TVL holds above ${money(p.tvl_usd * 0.8)}, never before. ${young ? 'Under 6 months tracked, so contract risk caps the first tranche at the minimum.' : 'Log every deposit date; duration evidence starts today.'} Time: 10 minutes to write the rule down.`,
+      killSwitch,
+    ];
+  }
+  if (archetype === 'Watch only') {
+    const probe = moneyExact(Math.max(100, Math.round(ticket / 2 / 50) * 50));
+    return [
+      `Probe, do not farm, ${p.name}: ${oddsPct}% odds at ${money(p.tvl_usd)} TVL does not justify the full ${ticketStr} ticket. Place a ${probe} minimal position for eligibility, keep the rest of the capital higher on the board, and let evidence upgrade this row.`,
+      setup,
+      `Upgrade trigger, written down now: scale to ${ticketStr} only if a points program or token language is published, TVL grows 25% from ${money(p.tvl_usd)} with odds-relevant news, or a re-run of this radar lifts odds above 35%. Until then, monthly checks only. ${momentum}. Time: 10 minutes a month.`,
+      dilution,
+      `Time-stop is the strategy here: ${timeStopDays} days with no token signal ends the probe and rotates capital upward; exit immediately below ${drawdownLevel} TVL, on an exploit, or on a written no-token statement. ${agePhrase}. Review monthly.`,
+    ];
+  }
+  // Core farm.
+  return [setup, core[book], dilution, cadence[book], presence, killSwitch, readiness].slice(0, 6);
 }
 
 // ------------------------------------------------------------------ board
@@ -1695,6 +1843,7 @@ export interface RadarData {
     odds: number;
     expectedValue: number;
     viability: string;
+    archetype: FarmArchetype;
     ticketUsd: number;
     farmSteps: string[];
     /** Grouped log-odds contributions summing to logit(odds), for the detail waterfall. */
@@ -1740,8 +1889,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   // Nearest tokenized peers for the detail comp table: real snapshot rows that record a
   // token with a market cap and pass the same eligibility rule as the value training set,
   // matched on size, category and chain overlap.
+  // Same $1M floor as value training: without it a $0.7M-cap peer printed as a
+  // 0.00x comp beside billion-dollar rows, which reads as a broken table.
   const tokenized = snapshot.protocols.filter(
-    (p) => recordsToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && valueEligible(p),
+    (p) => recordsToken(p) && p.mcap_usd !== null && p.mcap_usd >= 1e6 && valueEligible(p),
   );
   const peerCompsFor = (p: Protocol): RadarData['rows'][number]['peerComps'] => {
     const own = new Set(p.chains);
@@ -1754,7 +1905,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         const jaccard = union === 0 ? 0 : inter / union;
         const dist =
           Math.abs(Math.log10(q.tvl_usd) - Math.log10(p.tvl_usd)) +
-          (q.category === p.category ? 0 : 1.1) +
+          (q.category === p.category ? 0 : 1.4) +
           0.7 * (1 - jaccard);
         return { q, dist };
       })
@@ -1791,6 +1942,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds: round4(r.odds),
       expectedValue: implied,
       viability: viabilityTag(r.protocol.tvl_usd),
+      archetype: archetypeOf(r),
       ticketUsd: ticketUsd(r.protocol),
       farmSteps,
       oddsParts: oddsModel.parts(r.protocol),

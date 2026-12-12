@@ -72,7 +72,7 @@ function copyDirectory(from: string, to: string): string[] {
 const dashboardFiles = copyDirectory(join(here, 'dashboard'), join(outDir, 'dashboard'));
 if (!dashboardFiles.includes('index.html')) fail('dashboard/index.html is missing');
 const shots = copyDirectory(join(here, 'screenshots'), join(outDir, 'screenshots'));
-if (shots.length < 3) fail(`screenshots/ holds ${shots.length} images; hand in 3 (board, detail, filtered)`);
+if (shots.length < 3) fail(`screenshots/ holds ${shots.length} images; hand in 3-4 (board, detail, filtered, farm plan)`);
 for (const name of shots) {
   if (!IMAGE_NAME.test(name)) fail(`screenshots/${name}: name must be letters, digits and . _ -, 1-128 characters`);
 }
