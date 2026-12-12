@@ -147,10 +147,13 @@
       `${v.excludedNonComparable} non-comparable + ${v.excludedSmallMcap} sub-$1M + ` +
       `${v.excludedRatioOutliers} outliers excluded as scope definitions).<br>` +
       `<span class="muted-small">Full ${v.fullCount}-row universe: CV &times;${v.fullCvMedianFoldError.toFixed(2)}, ` +
-      `WF &times;${v.fullWalkForwardMedianFoldError.toFixed(2)} — full-universe errors published alongside.</span></p></div>` +
+      `WF &times;${v.fullWalkForwardMedianFoldError.toFixed(2)} — full-universe errors published alongside.<br>` +
+      `Error by TVL tier (same OOF): ` +
+      v.tierErrors.map(t => `${t.tier} &times;${t.medianFold.toFixed(2)} (${pct(t.within2x)} within 2&times;, n=${t.n})`).join(' &middot; ') +
+      `.</span></p></div>` +
 
       `<div class="card"><h2>Launch odds <span class="sub">logistic + stumps, temperature-scaled</span></h2>` +
-      `<div class="formula">logistic(size, log-age&sup2;, peers, SVD) + stumps, T=${o.temperature.toFixed(2)}</div><div class="metrics">` +
+      `<div class="formula">logistic(size, log-age&sup2;, peers, SVD, era) + stumps, T=${o.temperature.toFixed(2)}</div><div class="metrics">` +
       metric(o.cvAuc.toFixed(3), 'AUC, repeated CV') +
       metric(o.cvBrier.toFixed(3), `Brier (${pct(o.brierSkill)} skill vs base)`) +
       metric((o.calibrationBias >= 0 ? '+' : '') + (o.calibrationBias * 100).toFixed(1) + 'pp', 'calib. bias') +
@@ -564,14 +567,18 @@
       `Residual audit: worst early errors were non-comparable rows (bridges, CEX, versioned, sub-$1M caps); excluded, ` +
       `counted as itemized scope definitions for the target-matched training set; full-universe error ` +
       `published beside the matched one (CV &times;${v.fullCvMedianFoldError.toFixed(2)} vs ` +
-      `&times;${v.cvMedianFoldError.toFixed(2)}). Log(mcap/TVL) LAD ratio + blends measured no gain (terms strip). ` +
+      `&times;${v.cvMedianFoldError.toFixed(2)}). Error stratified by TVL tier on the cover: small caps price ` +
+      `tightest, the $10-50M mid-tier loosest — no tier is hidden. Log(mcap/TVL) LAD ratio, blends, flatter ` +
+      `quantile and core-only training measured no gain (terms strip). ` +
       `Implied values are order-of-magnitude ranking claims, not price targets. Whiskers: same quantile family, ` +
       `widened OOF to ${pct(v.whiskerCoverage, 1)} held-out coverage (50% target).</p>` +
       `<p><strong>Odds model.</strong> L2 logistic over ${o.universeCount} protocols (wrapped/staked/bridged, exchange ` +
       `excluded), depth-1 stumps on residuals, temperature T=${o.temperature.toFixed(2)} fit OOF. Features: size, ` +
-      `log-age + square, version/slug flags, multi-scale peer rates (k=10/25/40/80, chain-Jaccard), chain SVD. ` +
+      `log-age + square, version/slug flags, multi-scale peer rates (k=10/25/40/80, chain-Jaccard), chain SVD, ` +
+      `calendar era (listing year, points-era/legacy flags, era &times; log-age) and chain-cohort era (median ` +
+      `listing year of each chain's tracked protocols, refit per fold). ` +
       `Every group/learner ablated held-out (terms strip); category rates, growth, percentiles, velocity, regime ` +
-      `flags, rank-2 SVD dropped. Repeated stratified 5-fold CV: AUC ${o.cvAuc.toFixed(3)}, Brier ${o.cvBrier.toFixed(3)} ` +
+      `flags, rank-2 SVD, era buckets dropped. Repeated stratified 5-fold CV: AUC ${o.cvAuc.toFixed(3)}, Brier ${o.cvBrier.toFixed(3)} ` +
       `(${pct(o.brierSkill)} skill), calibration bias ${(o.calibrationBias * 100).toFixed(1)}pp, slope ` +
       `${o.calibrationSlope.toFixed(2)}, ECE ${pct(o.cvEce, 1)} inside the oracle band. Encodings, peer rates, ` +
       `SVD, stumps and temperature are refit inside each fold. ` +

@@ -19,8 +19,11 @@
 //
 //   ODDS   P(records a token | features) is an L2 logistic regression over size, log-age
 //          (linear + squared), chain footprint, a version-marker flag, slug type flags,
-//          multi-scale peer token rates (k = 10/25/40/80, plus a chain-Jaccard variant)
-//          and chain-matrix SVD components, with depth-1 boosted stumps fitted on its
+//          multi-scale peer token rates (k = 10/25/40/80, plus a chain-Jaccard variant),
+//          chain-matrix SVD components, a calendar-era term (listing year, points-era and
+//          legacy flags, era x log-age) and chain-cohort era features (the median listing
+//          year of each chain's tracked protocols, refit inside every fold), with
+//          depth-1 boosted stumps fitted on its
 //          residuals and one-parameter temperature scaling fit out of fold. Every term
 //          group and learner variant is measured by the same ablation protocol and
 //          shipped only on a measured improvement (terms strip). Read it as
@@ -419,6 +422,8 @@ export interface ValueModel {
   fullWalkForwardMedianFoldError: number;
   fullWalkForwardTest: number;
   fullCvMedianFoldError: number;
+  /** Repeated-CV median fold error stratified by TVL tier (same OOF protocol). */
+  tierErrors: Array<{ tier: string; n: number; medianFold: number; within2x: number }>;
   termTests: ValueTermTest[];
   /** Training points for the cover chart: [log10 TVL, log10 mcap, walk-forward test? 1:0]. */
   scatter: Array<[number, number, number]>;
@@ -626,6 +631,22 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
       },
     },
     {
+      term: 'quantile tau 0.45 (flatter slope)',
+      kept: false,
+      fit: (train) => {
+        const fit = fitValue(train, 0.45);
+        return (p) => predictLogValue(fit, p);
+      },
+    },
+    {
+      term: 'TVL >= $10M core-only training',
+      kept: false,
+      fit: (train) => {
+        const fit = fitValue(train.filter((p) => p.tvl_usd >= 1e7), 0.5);
+        return (p) => predictLogValue(fit, p);
+      },
+    },
+    {
       term: 'Huber spline alone (v2 P50)',
       kept: false,
       fit: (train) => {
@@ -671,6 +692,35 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     if (cov >= 0.5) break;
   }
 
+  // TVL-tier stratified error from the same repeated-CV out-of-fold predictions.
+  const tierOof: Array<{ tvl: number; absErr: number }> = [];
+  for (const seed of [0, 7919, 15838, 23757]) {
+    const folds = stratifiedFolds(matched, matched.map(() => 1), 5, seed);
+    for (let fold = 0; fold < 5; fold++) {
+      const train = matched.filter((_, i) => folds[i] !== fold);
+      const predict = mainFit(train);
+      matched.forEach((p, i) => {
+        if (folds[i] === fold) {
+          tierOof.push({ tvl: p.tvl_usd, absErr: Math.abs(predict(p) - Math.log10(p.mcap_usd as number)) });
+        }
+      });
+    }
+  }
+  const tierErrors = [
+    { tier: 'TVL < $10M', test: (tvl: number) => tvl < 1e7 },
+    { tier: 'TVL $10-50M', test: (tvl: number) => tvl >= 1e7 && tvl < 5e7 },
+    { tier: 'TVL >= $50M', test: (tvl: number) => tvl >= 5e7 },
+    { tier: 'TVL >= $10M core', test: (tvl: number) => tvl >= 1e7 },
+  ].map(({ tier, test }) => {
+    const list = tierOof.filter((e) => test(e.tvl));
+    return {
+      tier,
+      n: list.length / 4,
+      medianFold: round4(10 ** median(list.map((e) => e.absErr))),
+      within2x: round4(list.filter((e) => e.absErr <= Math.log10(2)).length / list.length),
+    };
+  });
+
   const fit = fitValue(matched, 0.5);
   const fitP25 = fitValue(matched, 0.25);
   const fitP75 = fitValue(matched, 0.75);
@@ -700,6 +750,7 @@ export function buildValueModel(protocols: Protocol[], asOfMs: number): ValueMod
     fullWalkForwardMedianFoldError: fullEval.wfMedianFold,
     fullWalkForwardTest: fullEval.wfTest,
     fullCvMedianFoldError: fullEval.cvMedianFold,
+    tierErrors,
     termTests,
     scatter: matched
       .map(
@@ -779,6 +830,8 @@ interface OddsContext {
   categoryTvlGap: (p: Protocol) => number;
   peerRates: (p: Protocol) => { a10: number; a25: number; a40: number; a80: number; j10: number; j40: number };
   svd: (p: Protocol) => number[];
+  /** [mean chain-cohort year - 2022, share legacy chains, share points-era chains, unknown flag]. */
+  chainEra: (p: Protocol) => number[];
 }
 
 const SVD_COMPONENTS = 5;
@@ -888,6 +941,23 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
     }
     return sorted.length === 0 ? 0.5 : lo / sorted.length;
   };
+  // Chain-cohort era: median listing year of the train protocols tracked on each chain.
+  // A protocol farming on legacy chains (median cohort <= 2022) sits in a different launch
+  // regime from one on points-era chains (median cohort >= 2024); refit per fold.
+  const chainYears = new Map<string, number[]>();
+  for (const p of train) {
+    if (p.listed_at === null) continue;
+    const yr = Number(p.listed_at.slice(0, 4)) + (Number(p.listed_at.slice(5, 7)) - 1) / 12;
+    for (const c of p.chains) {
+      const list = chainYears.get(c) ?? [];
+      list.push(yr);
+      chainYears.set(c, list);
+    }
+  }
+  const chainMedianYear = new Map<string, number>();
+  for (const [chain, years] of chainYears) {
+    if (years.length >= 3) chainMedianYear.set(chain, median(years));
+  }
   const logAge = (p: Protocol): number => Math.log10((ageYears(p, asOfMs) ?? 1.5) + 0.25);
   const trainLogTvl = train.map((p) => Math.log10(p.tvl_usd));
   const trainLogAge = train.map(logAge);
@@ -951,6 +1021,19 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
       }
       return out;
     },
+    chainEra: (p) => {
+      const years = p.chains
+        .map((c) => chainMedianYear.get(c))
+        .filter((y): y is number => y !== undefined);
+      if (years.length === 0) return [0, 0, 0, 1];
+      const mean = years.reduce((a, b) => a + b, 0) / years.length;
+      return [
+        mean - 2022,
+        years.filter((y) => y <= 2022).length / years.length,
+        years.filter((y) => y >= 2024).length / years.length,
+        0,
+      ];
+    },
   };
 }
 
@@ -963,9 +1046,12 @@ function oddsContext(train: Protocol[], asOfMs: number): OddsContext {
 const ODDS_GROUPS = [
   'base', 'peer', 'version', 'svd', 'ageSplines', 'change', 'rates',
   'ageQuad', 'catPct', 'velocity', 'regime', 'slugFlags', 'svd2',
+  'era', 'eraNum', 'chainEra',
 ] as const;
 type OddsGroup = (typeof ODDS_GROUPS)[number];
-const SHIPPED_GROUPS: OddsGroup[] = ['base', 'peer', 'version', 'svd', 'ageQuad', 'slugFlags'];
+const SHIPPED_GROUPS: OddsGroup[] = [
+  'base', 'peer', 'version', 'svd', 'ageQuad', 'slugFlags', 'eraNum', 'chainEra',
+];
 
 /** Ethereum L2s named in the snapshot, for the ecosystem-regime flags. */
 const L2_CHAINS = new Set([
@@ -1032,6 +1118,34 @@ function oddsFeatures(p: Protocol, ctx: OddsContext, asOfMs: number, groups: Odd
       );
     } else if (group === 'svd2') {
       out.push(...ctx.svd(p).slice(0, 2));
+    } else if (group === 'era') {
+      // Calendar-era buckets of the listing year (tested, dropped: no gain over eraNum).
+      const yr = p.listed_at === null ? null : Number(p.listed_at.slice(0, 4));
+      out.push(
+        yr !== null && yr <= 2020 ? 1 : 0,
+        yr === 2021 || yr === 2022 ? 1 : 0,
+        yr === 2023 ? 1 : 0,
+        yr === 2024 ? 1 : 0,
+        yr !== null && yr >= 2025 ? 1 : 0,
+        yr === null ? 1 : 0,
+      );
+    } else if (group === 'eraNum') {
+      // Continuous calendar era: listing year, points-era / legacy flags, era x log-age.
+      // Launch propensity is regime-dependent, not only age-dependent: a protocol listed
+      // into the 2024+ points meta faces different token economics from a 2021 survivor
+      // of the same tracked age.
+      const yr =
+        p.listed_at === null
+          ? null
+          : Number(p.listed_at.slice(0, 4)) + (Number(p.listed_at.slice(5, 7)) - 1) / 12;
+      out.push(
+        yr === null ? 0 : yr - 2022.5,
+        yr !== null && yr >= 2024 ? 1 : 0,
+        yr !== null && yr <= 2021.99 ? 1 : 0,
+        yr === null ? 0 : la * (yr - 2022.5),
+      );
+    } else if (group === 'chainEra') {
+      out.push(...ctx.chainEra(p));
     }
   }
   return out;
@@ -1161,6 +1275,9 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
     regime: 'ecosystem regime flags',
     slugFlags: 'slug version/type flags',
     svd2: 'rank-2 chain SVD',
+    era: 'calendar-era buckets',
+    eraNum: 'calendar era (listing year)',
+    chainEra: 'chain-cohort era',
   };
   const termTests: OddsTermTest[] = [];
   for (const group of SHIPPED_GROUPS) {
@@ -1173,7 +1290,7 @@ export function buildOddsModel(protocols: Protocol[], asOfMs: number): OddsModel
       deltaBrier: round4(dropped.brier - baseAblation.brier),
     });
   }
-  for (const group of ['rates', 'change', 'ageSplines', 'ageQuad', 'catPct', 'velocity', 'regime', 'slugFlags'] as OddsGroup[]) {
+  for (const group of ['rates', 'change', 'ageSplines', 'ageQuad', 'catPct', 'velocity', 'regime', 'slugFlags', 'era'] as OddsGroup[]) {
     if (SHIPPED_GROUPS.includes(group)) continue;
     const withGroup = evaluateOdds(universe, asOfMs, [...SHIPPED_GROUPS, group], ablationSeeds, 'blend');
     termTests.push({
@@ -1467,10 +1584,10 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
   );
 
   const cadence: Record<Playbook, string> = {
-    curators: `Review allocations ${reviewCadence}; log deposit dates and amounts, since duration-weighted snapshots reward positions that stay put. ${hot ? 'TVL is running hot (+10% or more in 7 days): front-load the ticket but cap total exposure until momentum cools.' : 'Add small top-ups after down weeks rather than chasing inflows.'} Cost: gas per rebalance. Time: 15 minutes per review.`,
+    curators: `Review ${p.name} allocations ${reviewCadence}; log deposit dates and amounts, since duration-weighted snapshots reward positions that stay put. ${hot ? 'TVL is running hot (+10% or more in 7 days): front-load the ticket but cap total exposure until momentum cools.' : 'Add small top-ups after down weeks rather than chasing inflows.'} Cost: gas per rebalance. Time: 15 minutes per review.`,
     dexs: `Rebalance LP ranges ${reviewCadence} and keep weekly swap count steady; if a points program exists, check whether LP fees or volume earn more and tilt toward the better-paid side. ${momentum}. Cost: gas per rebalance. Time: 20 minutes per session.`,
-    lending: `Top up or repay ${reviewCadence} to keep health factor above 1.8, and add a second collateral type once comfortable; multi-asset users read as real borrowers, not snapshot tourists. ${momentum}. Cost: gas plus interest drift. Time: 15 minutes per session.`,
-    yield: `Claim and reinvest rewards ${reviewCadence} instead of selling immediately, and add small top-ups after down weeks; compounding history is visible on-chain and hard to fake late. ${momentum}. Cost: claim gas. Time: 10 minutes per session.`,
+    lending: `Top up or repay on ${p.name} ${reviewCadence} to keep health factor above 1.8, and add a second collateral type once comfortable; multi-asset users read as real borrowers, not snapshot tourists. ${momentum}. Cost: gas plus interest drift. Time: 15 minutes per session.`,
+    yield: `Claim and reinvest ${p.name} rewards ${reviewCadence} instead of selling immediately, and add small top-ups after down weeks; compounding history is visible on-chain and hard to fake late. ${momentum}. Cost: claim gas. Time: 10 minutes per session.`,
     rwa: `Hold through at least one full distribution cycle and reinvest payouts where offered. ${agePhrase}; a regulated launch may snapshot verified holders only, so keep the position in the verified account. Time: 15 minutes ${reviewCadence}.`,
     derivs: `Keep a weekly trading rhythm on ${p.name} with sizes you can hold through volatility; record volume and fees paid, and stop if funding costs exceed the plausible points value. ${momentum}. Cost: fees as traded. Time: 30 minutes a week.`,
     staking: `Compound staking rewards ${reviewCadence} and vote in any governance polls open to stakers; delegation plus governance is the strongest pre-token signal this category emits. ${momentum}. Cost: claim gas. Time: 15 minutes per session.`,
@@ -1482,6 +1599,7 @@ function farmPlan(r: RankedProtocol, asOfMs: number): string[] {
       `Follow ${p.name}'s official channels and complete any quests, testnet tasks or points program it runs; ${agePhrase}, and ${urgency}. ${young ? 'Under 6 months tracked: contract risk is at its highest, so keep the ticket at the minimum until it seasons.' : 'Verify every announcement against official channels before acting.'} Cost: 30 minutes a week.`,
       `Join ${p.name}'s Discord and governance forum, read the roadmap for token language, and finish official quests as they appear; ${agePhrase}. Never invent a points multiplier in your head — if no program is published, assume none. Cost: 30 minutes a week, no capital.`,
       `Track ${p.name} announcements weekly and join its points or ambassador program if one opens; ${urgency}, so presence now is cheap optionality. ${young ? 'Young protocol: cap exposure and re-check audits monthly.' : ''} Cost: 20-30 minutes a week.`,
+      `Keep a dated log of ${p.name} milestones (audits, integrations, governance votes) and finish official quests as they appear; ${agePhrase}. Presence that predates any announcement is the cheapest signal to own. Cost: 20 minutes a week.`,
     ],
     23,
   );
